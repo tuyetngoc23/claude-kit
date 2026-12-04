@@ -1,6 +1,6 @@
 {
   "name": "ckit",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Session-aware verification, reuse detection across parallel sessions, a queue for sessions that run on their own, memory guard, install consent, project map and language policy for Claude Code (Angular, Next.js, Vite/React/Storybook, Node)",
   "author": { "name": "tuyetngoc23" },
   "homepage": "https://github.com/tuyetngoc23/claude-kit",

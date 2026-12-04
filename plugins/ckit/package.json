@@ -1,6 +1,6 @@
 {
   "name": "ckit",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Claude Code plugin: session-aware verification, reuse detection, memory guard, install consent and language policy",
   "license": "MIT",
