@@ -33,7 +33,12 @@ const MAX_BYTES = 2 * 1024 * 1024;
 
 const hits = [];
 for (const file of listFiles()) {
-  if (path.resolve(file) === SELF || path.basename(file) === NAMES_FILE || SKIP_FILES.has(path.basename(file)) || BINARY.test(file))
+  if (
+    path.resolve(file) === SELF ||
+    path.basename(file) === NAMES_FILE ||
+    SKIP_FILES.has(path.basename(file)) ||
+    BINARY.test(file)
+  )
     continue;
   if (path.basename(file).startsWith('.env')) {
     hits.push(`${rel(file)}: env file must not be committed`);
