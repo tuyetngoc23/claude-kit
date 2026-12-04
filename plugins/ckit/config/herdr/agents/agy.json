@@ -1,0 +1,7 @@
+{
+  "rows": [
+    ["state_icon", "machine", "workspace", "tab"],
+    ["agent"],
+    [{ "token": "state_text", "rules": "wait" }]
+  ]
+}

@@ -1,0 +1,23 @@
+# One pull request a month per group: each one runs the whole test matrix.
+# A major version comes alone, so it can be judged apart from the small updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        patterns: ['*']
+        update-types: [minor, patch]
+    ignore:
+      # From 7.0 on the package exports only its version: the parser ckit reads code with is gone.
+      - dependency-name: typescript
+        versions: ['>=7.0.0']

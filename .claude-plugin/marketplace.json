@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "ckit",
+  "owner": { "name": "tuyetngoc23" },
+  "metadata": {
+    "description": "Shared Claude Code tooling: session-aware verification, reuse detection across parallel sessions, a queue for sessions that run on their own, memory guard, install consent, project map and language policy",
+    "version": "0.2.1"
+  },
+  "plugins": [
+    {
+      "name": "ckit",
+      "source": "./plugins/ckit",
+      "description": "Session guard and session queue hooks, verify-changes, parallel-reuse, memory-guard, install-guard, project-map and code-comments skills with Angular, Next.js, Vite/React/Storybook and Node adapters",
+      "author": { "name": "tuyetngoc23" },
+      "license": "MIT",
+      "keywords": ["verify", "hooks", "memory", "angular", "next", "vite", "react", "storybook"]
+    }
+  ]
+}

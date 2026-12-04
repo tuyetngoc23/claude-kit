@@ -1,0 +1,13 @@
+{
+  "$comment": "ckit project config for a plain Node package or a monorepo root. Every key is optional. Stored under ~/.config/claude-kit/, never in the repository: projects/<hash>.json for one checkout, repos/<repo-hash>.json (ckit config init --shared) for every clone of the repository.",
+  "adapter": "auto",
+  "size": { "limit": 800 },
+  "tests": { "command": null, "$comment": "e.g. \"node --test\" or \"npm test -- {files}\"" },
+  "build": { "command": null },
+  "reuse": { "roots": ["."] },
+  "subagentContext": { "files": ["AGENTS.md", "CLAUDE.local.md"] },
+  "policy": {
+    "git": "allow",
+    "$comment": "allow switches the git rules off, for a personal project; working-branches (the default) keeps protected branches closed and asks before a git write the user did not ask for; readonly refuses every git write"
+  }
+}

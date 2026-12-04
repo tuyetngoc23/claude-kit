@@ -1,0 +1,354 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/tuyetngoc23/claude-kit/plugins/ckit/config/claude-kit.schema.json",
+  "title": "ckit project configuration",
+  "description": "Layered: ~/.config/claude-kit/config.json → ~/.config/claude-kit/repos/<repo-hash>.json (every clone and worktree of one repository) → ~/.config/claude-kit/projects/<hash>.json (one checkout) → <root>/.claude/claude-kit.json → $CLAUDE_KIT_CONFIG → environment. Objects merge key by key; arrays replace.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$comment": { "type": "string" },
+    "$project": {
+      "type": "string",
+      "description": "Absolute path of the project this file was created for (informational)."
+    },
+    "$repository": {
+      "type": "string",
+      "description": "Name of the repository whose clones and worktrees share this file, as `ckit config init --shared` wrote it (informational)."
+    },
+    "adapter": { "enum": ["auto", "angular", "next", "vite", "node"], "default": "auto" },
+    "src": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "include": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Globs (repo-relative, POSIX) of source files checked for size and reuse."
+        },
+        "exclude": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "size": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "default": 800 },
+        "include": { "type": ["array", "null"], "items": { "type": "string" } },
+        "exclude": { "type": ["array", "null"], "items": { "type": "string" } }
+      }
+    },
+    "comments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "english": { "type": "boolean", "default": true },
+        "maxLines": { "type": "integer", "minimum": 1, "default": 2 },
+        "extensions": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "prettier": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "enum": ["auto", true, false] } }
+    },
+    "lint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "enum": ["auto", true, false] } }
+    },
+    "i18n": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "enum": ["auto", true, false] },
+        "files": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Templates with {lang} and optional {ns}, e.g. src/i18n/locales/{lang}/{ns}.json"
+        },
+        "languages": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Leave empty to discover languages from the files on disk."
+        },
+        "reference": { "type": "string", "default": "en" }
+      }
+    },
+    "typecheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "enum": ["auto", true, false] },
+        "tsconfig": { "type": ["string", "null"] },
+        "before": {
+          "type": ["string", "null"],
+          "description": "Shell command run in the package before the type-check (generators)."
+        },
+        "$comment": { "type": "string" }
+      }
+    },
+    "tests": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runner": { "enum": ["auto", "karma", "vitest", "jest", "node"] },
+        "command": {
+          "type": ["string", "null"],
+          "description": "Overrides the runner; {files} expands to the changed files relative to the package."
+        },
+        "specMap": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "specSuffixes": { "type": "array", "items": { "type": "string" } },
+        "browser": { "type": "string", "default": "ChromeHeadless" },
+        "$comment": { "type": "string" }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": ["string", "null"],
+          "description": "\"auto\", null (skip) or a shell command; {outDir} expands to a temp dir."
+        },
+        "$comment": { "type": "string" }
+      }
+    },
+    "reuse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "roots": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "git pathspecs scanned for uncommitted work. Default: [\".\"], the whole repository."
+        },
+        "include": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "description": "Globs of the files read for declarations. Default: every JS and TS file; null uses src.include."
+        },
+        "exclude": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "description": "Globs left out. Default: null, which uses src.exclude (tests, stories, generated files, node_modules)."
+        },
+        "featureRoot": { "type": ["string", "null"] },
+        "fileOrder": { "type": "array", "items": { "type": "string" } },
+        "fileRoles": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "role → regular expression on the repo-relative path."
+        }
+      }
+    },
+    "map": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keyPackages": { "type": "array", "items": { "type": "string" } },
+        "integrationBranch": { "type": ["string", "null"] }
+      }
+    },
+    "memoryGuard": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "enum": ["auto", "enforce", true, false] },
+        "floorMB": { "type": ["integer", "null"] },
+        "budgets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": { "reserve": { "type": "integer" }, "cap": { "type": "integer" } }
+          }
+        },
+        "reserve": {
+          "enum": ["measured", "base"],
+          "default": "measured",
+          "description": "measured: a job is granted at its start what the highest of its last five runs in this project used, plus a margin; a command that was never measured gets the default of its kind. base: the same, but never below that default. A reserve set in budgets or with --reserve raises the grant, and lowers it to no less than half of what was measured."
+        },
+        "swapCredit": {
+          "type": ["integer", "string"],
+          "pattern": "^auto$",
+          "minimum": 0,
+          "default": "auto",
+          "description": "How much free swap counts as room for jobs, in MB. auto: half of the free swap, at most an eighth of the RAM. 0: swap never counts. Whatever is set, swap that is nearly full counts for nothing."
+        },
+        "requeue": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "default": 1,
+          "description": "How often a type-check, test run or build that was stopped for lack of memory waits and runs again by itself, within its --wait. 0: it ends with exit code 75 at once."
+        },
+        "hopelessWaitSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 60,
+          "description": "How long a job keeps waiting when no running job would give back enough memory, before it gives up with exit code 75. 0 waits for the whole --wait."
+        },
+        "idleSeconds": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Seconds without use after which a shared dev server or a headless browser is stopped. 0 never stops it.",
+          "properties": {
+            "serve": { "type": "integer", "minimum": 0, "default": 900 },
+            "chrome": { "type": "integer", "minimum": 0, "default": 300 }
+          }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "git": {
+          "enum": ["readonly", "working-branches", "allow"],
+          "default": "working-branches",
+          "description": "working-branches: Claude may write with git on working branches and never on a protected one; a git write runs without a prompt only in a turn whose message asked for git, and a risky one (force push, reset, rebase, stash, deleting a branch) always asks. readonly: every git write is refused. allow: git is not checked. A value that is none of these is read as readonly."
+        },
+        "protectedBranches": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Branches Claude may not write to under policy.git \"working-branches\", on top of the built-in names (main, master, develop, dev, staging, production, release/*, deploy/*), the default branch of every remote and map.integrationBranch. * stands for any characters, a slash included; upper and lower case are one name. An entry that starts with ! takes a name off the list, for example \"!dev\". Unlike other lists, the entries of all config files add up, read in the order the files are layered, and a later entry wins. The list that counts is the one of the repository a command writes to."
+        },
+        "gitRequestWords": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Extra words that make a message of the user count as a request for git, next to the built-in ones (git, commit, push, pull, merge, rebase, stash, cherry-pick, branch, amend, squash, PR, MR). Meant for the name of a slash command of yours that commits or pushes, for example \"ship\". The entries of all config files add up."
+        },
+        "installs": {
+          "enum": ["ask", "allow"],
+          "default": "ask",
+          "description": "ask: every install or download needs the user's consent and temporary installs are removed after the run. allow: the install rules are off."
+        },
+        "protectedDirs": { "type": "array", "items": { "type": "string" } },
+        "otherCheckoutPorts": {
+          "enum": ["deny", "allow"],
+          "default": "deny",
+          "description": "deny: a command naming a local URL that is served from another checkout of the same repository is refused, because it would test the other working tree; a command that only searches for or prints the URL passes. allow: no check."
+        },
+        "$comment": { "type": "string" }
+      }
+    },
+    "subagentContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "files": { "type": "array", "items": { "type": "string" } } }
+    },
+    "langPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" }, "file": { "type": ["string", "null"] } }
+    },
+    "speedPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "effortNote": { "type": "boolean" },
+        "planEffort": { "enum": ["low", "medium", "high", "xhigh", "max", null] },
+        "exploreModel": { "enum": ["haiku", "sonnet", "opus", "fable", null] },
+        "buildModel": { "enum": ["haiku", "sonnet", "opus", "fable", null] },
+        "clearContextTokens": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "sessionQueue": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Sessions that run on their own take turns in one directory: the session that started changing it first holds it, a later one waits inside its tool call. Reading and searching never wait. CLAUDE_KIT_SESSION_QUEUE=off turns the queue off for one session."
+        },
+        "release": {
+          "enum": ["pushed", "turn"],
+          "default": "pushed",
+          "description": "When the session ahead lets the next one go. pushed: its turn is over and the files it changed since it took the directory are committed and on a remote (without a remote: committed). turn: its turn is over. Outside a git repository both mean turn."
+        },
+        "modes": {
+          "type": "array",
+          "items": { "enum": ["acceptEdits", "auto", "bypassPermissions", "dontAsk"] },
+          "default": ["acceptEdits", "auto", "bypassPermissions", "dontAsk"],
+          "description": "The permission modes that queue. A headless run (claude -p) queues in every mode but plan. A session in default or plan mode never waits and holds no place."
+        },
+        "waitMinutes": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 715,
+          "default": 45,
+          "description": "How long one tool call waits before it comes back with the request to make the same call again. The session keeps its place. Below 60 the round trip keeps the session's prompt cache alive."
+        }
+      }
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "configDirs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "More Claude Code config directories for `ckit cache` to look at, as full paths or starting with ~/. ckit already finds the one of this session, ~/.claude, every ~/.claude-* that holds projects, sessions or a list of installed plugins, and the ones running sessions were started with. A directory outside the home folder is reported and counts when ckit decides what is in use, but nothing in it is removed."
+        },
+        "keepVersions": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "How many Claude Code binaries stay as spares besides the ones in use: the newest ones. Claude Code switches back to a spare when an update fails, so at least one always stays."
+        },
+        "unusedDays": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "After how many days without a sign of use a leftover counts as unused. `ckit cache clean --older <days>` sets one number for every group for one run. What was used in the last 24 hours is never removed.",
+          "properties": {
+            "claude-versions": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "description": "Claude Code binaries that no process runs, no lock or session names and the `claude` command does not start: days since the binary was last started."
+            },
+            "claude-plugins": {
+              "type": "integer",
+              "minimum": 14,
+              "default": 14,
+              "description": "Plugin versions that no list of installed plugins names any more: days since they were replaced. Claude Code removes them itself after 14 days while a session uses the config directory, and ckit never does it sooner."
+            },
+            "claude-logs": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 30,
+              "description": "Log files of MCP servers: days since the file was last written."
+            },
+            "chrome-headless": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "description": "Profile folders of headless Chrome that no browser holds: days since anything in them was written."
+            },
+            "npx": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 30,
+              "description": "Tools npx downloaded: days since a file of the tool was last read. Counted only where the filesystem notes reads."
+            }
+          }
+        },
+        "clean": {
+          "type": "array",
+          "items": {
+            "enum": ["claude-versions", "claude-plugins", "claude-logs", "chrome-headless", "npx"]
+          },
+          "default": ["claude-versions", "claude-plugins", "claude-logs", "chrome-headless", "npx"],
+          "description": "The groups `ckit cache clean` may remove from. A group left out is still measured and reported. `--only` names the groups for one run."
+        }
+      }
+    }
+  }
+}

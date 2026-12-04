@@ -1,0 +1,21 @@
+{
+  "name": "claude-kit",
+  "private": true,
+  "description": "Development tools for the ckit plugin. The plugin lists no npm packages, so installing it adds no node_modules.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "cd plugins/ckit && node --test && node ../../scripts/check-public.mjs",
+    "test:portable": "cd plugins/ckit && CLAUDE_KIT_NO_PROCFS=1 CLAUDE_KIT_NO_SYSTEMD=1 node --test",
+    "check:public": "node scripts/check-public.mjs",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "release": "node scripts/release.mjs"
+  },
+  "devDependencies": {
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.3"
+  }
+}

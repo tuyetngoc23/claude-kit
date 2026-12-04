@@ -1,0 +1,23 @@
+{
+  "$comment": "ckit project config for a Next.js app. Every key is optional. Stored under ~/.config/claude-kit/, never in the repository: projects/<hash>.json for one checkout, repos/<repo-hash>.json (ckit config init --shared) for every clone of the repository.",
+  "adapter": "next",
+  "size": { "limit": 800 },
+  "lint": { "enabled": "auto" },
+  "i18n": { "files": ["messages/{lang}.json", "public/locales/{lang}/{ns}.json"] },
+  "typecheck": { "tsconfig": null },
+  "tests": {
+    "runner": "auto",
+    "command": null,
+    "$comment": "runner auto picks vitest or jest; command overrides it, {files} expands to the changed files"
+  },
+  "build": {
+    "command": "auto",
+    "$comment": "auto runs `next build` with the flags of the package's build script, from Next 16 on; null disables it"
+  },
+  "reuse": { "featureRoot": null },
+  "policy": {
+    "git": "working-branches",
+    "protectedBranches": [],
+    "$comment": "protectedBranches adds this repository's own protected names to the built-in ones, e.g. [\"hotfix/*\", \"qa\"]; git \"readonly\" refuses every git write"
+  }
+}

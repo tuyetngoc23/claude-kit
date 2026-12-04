@@ -1,0 +1,495 @@
+// The session queue of one directory. Sessions that run on their own take turns in it: every
+// Claude Code process has one ticket, and the ticket with the lowest number holds the directory.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { gatedWait } from './gate.mjs';
+import { isSessionId, sessionDir, toRepoPath } from './manifest.mjs';
+import { GIT_ROOT, isUnderRoot, QUEUE_DIR, ROOT } from './root.mjs';
+import { isAlive, psRows, startTicks } from './scope.mjs';
+import { pendingWork } from './session-queue-git.mjs';
+
+export const TICKETS_DIR = path.join(QUEUE_DIR, 'tickets');
+export const QUEUE_MODES = ['acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'];
+const GATE = path.join(QUEUE_DIR, 'gate');
+const TICKET = /^(\d+)\.json$/;
+const POLL_MS = 500;
+const WAIT_MINUTES = 45;
+// Claude Code ends a hook at the timeout in hooks.json (12 hours): one wait stays below it.
+const MAX_WAIT_MINUTES = 715;
+// A ticket last written this long before the machine started has no running process behind it.
+const BOOT_SLACK_MS = 60_000;
+const GARBAGE_MS = 2000;
+const GIT_MS = 3000;
+const GIT_SLOW_MS = 30_000;
+
+const positive = (value) => (Number(value) > 0 ? Number(value) : null);
+
+// `raw` is the `sessionQueue` part of the config. The two variables let a test run in milliseconds.
+export function queueSettings(raw = {}, env = process.env) {
+  const pollMs = positive(env.CLAUDE_KIT_QUEUE_POLL_MS) ?? POLL_MS;
+  const minutes = Math.min(positive(raw?.waitMinutes) ?? WAIT_MINUTES, MAX_WAIT_MINUTES);
+  const modes = Array.isArray(raw?.modes) ? raw.modes : QUEUE_MODES;
+  return {
+    enabled: raw?.enabled !== false && env.CLAUDE_KIT_SESSION_QUEUE !== 'off',
+    release: raw?.release === 'turn' ? 'turn' : 'pushed',
+    modes: new Set(modes.filter((mode) => QUEUE_MODES.includes(mode))),
+    sliceMs: positive(env.CLAUDE_KIT_QUEUE_WAIT_MS) ?? minutes * 60_000,
+    pollMs,
+    // The slower checks keep their pace relative to one look at the queue.
+    gitEveryMs: pollMs * 20,
+    watchMs: pollMs * 20,
+    stickyMs: pollMs * 4,
+  };
+}
+
+// Nobody watches a headless run, whatever its mode; a session in plan mode changes no file.
+export const takesPart = (mode, settings, env = process.env) =>
+  settings.modes.has(mode) || (env.CLAUDE_CODE_SESSION_ATTENDED === '0' && mode !== 'plan');
+
+// Claude Code keeps one status file per process; the pid inside tells it from a leftover.
+export function readStatus(file, pid) {
+  if (!file) return null;
+  try {
+    const status = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Number(status?.pid) === pid ? status : null;
+  } catch {
+    return null;
+  }
+}
+
+// The Claude Code process a hook belongs to: its parent, or the pid Claude Code exports when a
+// shell stands in between. `born` tells it from a later process that got the same pid.
+export function ownerOf(sessionId, env = process.env, parent = process.ppid) {
+  const dir = path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
+  const file = (pid) => path.join(dir, `${pid}.json`);
+  const candidates = [parent, Number(env.CLAUDE_PID)].filter(
+    (pid) => Number.isInteger(pid) && pid > 1,
+  );
+  let pid = candidates.find((candidate) => readStatus(file(candidate), candidate)) ?? null;
+  const statusFile = pid ? file(pid) : null;
+  pid ??= candidates.slice(1).find((candidate) => isAlive(candidate)) ?? candidates[0] ?? null;
+  return { pid, born: pid ? startTicks(pid) : null, statusFile, sessionId };
+}
+
+const kindOf = (born) => (/^\d+$/.test(String(born)) ? 'ticks' : 'text');
+// Two start marks are compared only when they are of one kind: /proc gives ticks, `ps` a date.
+const sameBirth = (a, b) =>
+  a == null || b == null || kindOf(a) !== kindOf(b) || String(a) === String(b);
+
+export const isMine = (ticket, owner) =>
+  ticket.data.pid === owner.pid && sameBirth(ticket.data.born, owner.born);
+
+// The time is read before the content: a ticket its owner touches in between then differs from
+// what was seen, and nobody removes it on old news.
+function readTicket(file, seq) {
+  try {
+    const { mtimeMs } = fs.statSync(file);
+    const raw = fs.readFileSync(file, 'utf8');
+    const data = JSON.parse(raw);
+    if (!Number.isInteger(data?.pid) || !Array.isArray(data.sessions)) return null;
+    return { seq, file, mtimeMs, raw, data };
+  } catch {
+    return null;
+  }
+}
+
+function numbered() {
+  try {
+    return fs
+      .readdirSync(TICKETS_DIR)
+      .map((name) => ({ name, seq: Number(TICKET.exec(name)?.[1]) }))
+      .filter((entry) => entry.seq > 0);
+  } catch {
+    return [];
+  }
+}
+
+// Every ticket that can be read, the holder of the directory first. Needs no gate.
+export function readQueue() {
+  return numbered()
+    .map(({ name, seq }) => readTicket(path.join(TICKETS_DIR, name), seq))
+    .filter(Boolean)
+    .sort((a, b) => a.seq - b.seq);
+}
+
+function inGate(work) {
+  fs.mkdirSync(TICKETS_DIR, { recursive: true, mode: 0o700 });
+  const done = gatedWait(GATE, work);
+  if (!done) throw new Error('the gate of the session queue stayed busy');
+  return done.value;
+}
+
+function replace(ticket, data) {
+  const tmp = `${ticket.file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data));
+  fs.renameSync(tmp, ticket.file);
+  return readTicket(ticket.file, ticket.seq);
+}
+
+// What a crashed writer left behind, and a ticket nobody can read, go once they have aged.
+function sweep() {
+  let names = [];
+  try {
+    names = fs.readdirSync(TICKETS_DIR);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const file = path.join(TICKETS_DIR, name);
+    const seq = Number(TICKET.exec(name)?.[1]);
+    if (seq > 0 && readTicket(file, seq)) continue;
+    try {
+      if (Date.now() - fs.statSync(file).mtimeMs > GARBAGE_MS) fs.rmSync(file, { force: true });
+    } catch {
+      continue;
+    }
+  }
+}
+
+// The ticket appears under its number complete or not at all: a link fails when the number is
+// taken, so two sessions never share one even if both got past the gate.
+function create(owner, mode) {
+  const data = {
+    v: 1,
+    pid: owner.pid,
+    born: owner.born,
+    statusFile: owner.statusFile,
+    sessions: [owner.sessionId].filter(Boolean),
+    mode,
+    at: Date.now(),
+  };
+  let seq = Math.max(0, ...numbered().map((entry) => entry.seq)) + 1;
+  for (let attempt = 0; ; attempt++, seq++) {
+    const file = path.join(TICKETS_DIR, `${String(seq).padStart(8, '0')}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ ...data, seq }));
+    try {
+      fs.linkSync(tmp, file);
+      return readTicket(file, seq);
+    } catch (error) {
+      if (error.code !== 'EEXIST' || attempt >= 5) throw error;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+}
+
+const manifestFile = (id) => path.join(sessionDir(id), 'files.txt');
+
+function manifestSize(id) {
+  try {
+    return fs.statSync(manifestFile(id)).size;
+  } catch {
+    return 0;
+  }
+}
+
+// The files a session recorded after `offset` bytes of its list. A list that is shorter than
+// the offset was started anew, so all of it counts.
+function filesAfter(id, offset) {
+  try {
+    const all = fs.readFileSync(manifestFile(id));
+    const from = offset > all.length ? 0 : offset;
+    return all.subarray(from).toString('utf8').split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+// A worktree or clone below the root is a checkout of its own: its files are not this queue's.
+export function nestedCheckout(rel, root = ROOT) {
+  let dir = path.dirname(path.join(root, rel));
+  for (; isUnderRoot(dir, root); dir = path.dirname(dir))
+    if (fs.existsSync(path.join(dir, '.git'))) return true;
+  return false;
+}
+
+// The path of a file inside this checkout, or null for a file that is none of its business.
+export function ownPath(file, { cwd = ROOT } = {}) {
+  const rel = toRepoPath(file, { cwd });
+  return rel && !nestedCheckout(rel) ? rel : null;
+}
+
+// `offsets` maps a session id to the length its list of changed files had at some moment.
+export function changedSince(offsets = {}) {
+  const files = new Set();
+  for (const [id, offset] of Object.entries(offsets)) {
+    if (!isSessionId(id)) continue;
+    for (const rel of filesAfter(id, Number(offset) || 0)) if (!nestedCheckout(rel)) files.add(rel);
+  }
+  return [...files];
+}
+
+// What the ticket's sessions changed since they took the directory. A ticket that never held
+// it changed nothing: its calls were held back.
+export const pendingFiles = (ticket) =>
+  ticket.data.granted ? changedSince(ticket.data.since) : [];
+
+// Notes that the owner is at work, under a new session id too (`/clear` starts one in the same
+// process), and that a turn marked as ended goes on.
+function refresh(mine, owner, mode) {
+  const data = { ...mine.data };
+  let changed = false;
+  if (owner.sessionId && !data.sessions.includes(owner.sessionId)) {
+    data.sessions = [...data.sessions, owner.sessionId];
+    if (data.granted)
+      data.since = { ...data.since, [owner.sessionId]: manifestSize(owner.sessionId) };
+    changed = true;
+  }
+  if (data.closed) {
+    delete data.closed;
+    changed = true;
+  }
+  if (owner.statusFile && data.statusFile !== owner.statusFile) {
+    data.statusFile = owner.statusFile;
+    changed = true;
+  }
+  if (mode && data.mode !== mode) {
+    data.mode = mode;
+    changed = true;
+  }
+  if (changed) return replace(mine, data);
+  const now = new Date();
+  fs.utimesSync(mine.file, now, now);
+  return readTicket(mine.file, mine.seq);
+}
+
+// From here on the ticket holds the directory: only what its sessions change after this moment
+// has to be committed before the next one may start.
+function grant(mine) {
+  const since = {};
+  for (const id of mine.data.sessions) since[id] = manifestSize(id);
+  const data = { ...mine.data, granted: { at: Date.now() }, since };
+  delete data.denied;
+  return replace(mine, data);
+}
+
+// Finds this process's ticket, or makes one at the end of the queue, and notes that its owner
+// is at work. Inside the gate, so two sessions never both come out as the first.
+export function enter(owner, { mode = null, create: make = true } = {}) {
+  return inGate(() => {
+    let mine = readQueue().find((ticket) => isMine(ticket, owner)) ?? null;
+    let created = false;
+    if (!mine && make) {
+      sweep();
+      mine = create(owner, mode);
+      created = true;
+    }
+    let grantedNow = false;
+    if (mine) {
+      mine = refresh(mine, owner, mode) ?? mine;
+      if (readQueue()[0]?.seq === mine.seq && !mine.data.granted) {
+        mine = grant(mine) ?? mine;
+        grantedNow = true;
+      }
+    }
+    const queue = readQueue();
+    return { mine, head: queue[0] ?? null, count: queue.length, created, grantedNow };
+  });
+}
+
+export const holds = (state) => Boolean(state.mine && state.head?.seq === state.mine.seq);
+
+// Removes a ticket only if it still is what the caller judged: an owner that came back to work
+// in between has touched it.
+export function removeIfSame(seen) {
+  return inGate(() => {
+    const now = readTicket(seen.file, seen.seq);
+    if (!now || now.raw !== seen.raw || now.mtimeMs !== seen.mtimeMs) return false;
+    fs.rmSync(seen.file, { force: true });
+    return true;
+  });
+}
+
+// Takes the ticket with this number out of the queue, whatever its state: the user's decision.
+export function release(seq) {
+  return inGate(() => {
+    const ticket = readQueue().find((entry) => entry.seq === seq);
+    if (ticket) fs.rmSync(ticket.file, { force: true });
+    return ticket ?? null;
+  });
+}
+
+export function leave(owner) {
+  return inGate(() => {
+    const mine = readQueue().find((ticket) => isMine(ticket, owner));
+    if (mine) fs.rmSync(mine.file, { force: true });
+    return Boolean(mine);
+  });
+}
+
+// Writes fields into this process's ticket. `keepTime` leaves the time of the owner's last
+// work as it was: a mark made when a turn ends is no work.
+export function mark(owner, fields, { keepTime = false } = {}) {
+  return inGate(() => {
+    const mine = readQueue().find((ticket) => isMine(ticket, owner));
+    if (!mine) return null;
+    const next = replace(mine, { ...mine.data, ...fields });
+    if (!keepTime) return next;
+    const then = new Date(mine.mtimeMs);
+    fs.utimesSync(mine.file, then, then);
+    return readTicket(mine.file, mine.seq);
+  });
+}
+
+// A waiting session keeps on its own ticket whom it waited for and from where their lists of
+// changed files count, because their tickets are gone by the time it may start.
+export function noteAhead(owner, head) {
+  return inGate(() => {
+    const mine = readQueue().find((ticket) => isMine(ticket, owner));
+    if (!mine) return null;
+    const seen = { ...mine.data.seen };
+    for (const id of head.data.sessions) seen[id] ??= head.data.since?.[id] ?? manifestSize(id);
+    const ahead = [...new Set([...(mine.data.ahead ?? []), labelOf(head)])];
+    return replace(mine, { ...mine.data, seen, ahead });
+  });
+}
+
+function answers(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// A process that answers no signal is gone. Whether it is a zombie, or another process under
+// the same pid, costs a `ps` run where there is no /proc: `memo` spaces those looks out.
+export function ownerAlive(ticket, memo = null, everyMs = 0) {
+  const { pid, born } = ticket.data;
+  if (ticket.mtimeMs < Date.now() - os.uptime() * 1000 - BOOT_SLACK_MS) return false;
+  if (!answers(pid)) return false;
+  if (memo?.alivePid === pid && Date.now() - memo.aliveAt < everyMs) return true;
+  const alive = isAlive(pid) && sameBirth(born, startTicks(pid));
+  if (memo && alive) Object.assign(memo, { alivePid: pid, aliveAt: Date.now() });
+  return alive;
+}
+
+// 'gone': no process behind the ticket. 'over': its turn has ended. 'open': it is at work or
+// waits for the user. `watchedMs` is how long the caller has seen the ticket unchanged.
+export function turnOf(ticket, { watchedMs = 0, watchMs = Infinity, memo, aliveEveryMs } = {}) {
+  if (!ownerAlive(ticket, memo, aliveEveryMs)) return { state: 'gone', status: null };
+  const status = readStatus(ticket.data.statusFile, ticket.data.pid);
+  if (status?.status) {
+    const at = Number(status.statusUpdatedAt ?? status.updatedAt) || 0;
+    // An idle status older than the owner's last work is from before the turn that runs now.
+    const over = status.status === 'idle' && at > ticket.mtimeMs;
+    return { state: over ? 'over' : 'open', status };
+  }
+  // Without a status file only the Stop hook tells, and another hook may still keep the turn
+  // going: its mark counts once the ticket stayed as it is for a while.
+  const over = Boolean(ticket.data.closed) && watchedMs >= watchMs;
+  return { state: over ? 'over' : 'open', status: null };
+}
+
+export function labelOf(ticket, status = readStatus(ticket.data.statusFile, ticket.data.pid)) {
+  const id = ticket.data.sessions.at(-1)?.slice(0, 8);
+  const tag = id ?? `pid ${ticket.data.pid}`;
+  return status?.name ? `${status.name} (${tag})` : `session ${tag}`;
+}
+
+// Whether the ticket at the head may go: its process is gone, or its turn is over and, under
+// "pushed", git holds all it changed. `memo` spaces out the questions to git between calls.
+export function judgeHead(head, settings, memo = {}, ask = pendingWork) {
+  const now = Date.now();
+  if (memo.seq !== head.seq || memo.mtimeMs !== head.mtimeMs || memo.raw !== head.raw)
+    Object.assign(memo, { seq: head.seq, mtimeMs: head.mtimeMs, raw: head.raw, since: now });
+  const watch = { watchedMs: now - memo.since, watchMs: settings.watchMs };
+  const turn = turnOf(head, { ...watch, memo, aliveEveryMs: settings.gitEveryMs });
+  if (turn.state !== 'over') return { go: turn.state === 'gone', turn };
+  if (settings.release !== 'pushed' || !GIT_ROOT) return { go: true, turn };
+  const files = pendingFiles(head);
+  if (!files.length) return { go: true, turn };
+  if (memo.git && memo.gitSeq === head.seq && now - memo.gitAt < settings.gitEveryMs)
+    return { go: false, turn, pending: memo.git };
+  const pending = ask(ROOT, files, { timeoutMs: memo.gitMs ?? GIT_MS });
+  // Git that did not answer in time gets longer at the next question.
+  memo.gitMs =
+    pending.state === 'unknown' ? Math.min((memo.gitMs ?? GIT_MS) * 2, GIT_SLOW_MS) : GIT_MS;
+  Object.assign(memo, { git: pending, gitSeq: head.seq, gitAt: Date.now() });
+  // Git that fails cannot hold a queue: the files count as taken care of.
+  return { go: pending.state === 'clear' || pending.state === 'error', turn, pending };
+}
+
+// True when `pid` runs somewhere below `ancestor`: a headless Claude that a session started
+// from its own shell works on behalf of that session.
+export function runsUnder(pid, ancestor, rows = psRows()) {
+  const parents = new Map(rows.map((row) => [row.pid, row.ppid]));
+  let at = parents.get(pid);
+  for (let hops = 0; at > 1 && hops < 64; hops++) {
+    if (at === ancestor) return true;
+    at = parents.get(at);
+  }
+  return false;
+}
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Waits until this process's ticket is the first, or until the slice is over. It looks without
+// the gate and enters it only to change something; a round that fails is tried again.
+export async function waitForTurn(owner, settings, { mode = null, sleep = pause, ask } = {}) {
+  const started = Date.now();
+  const memo = {};
+  let noted = null;
+  let held = null;
+  let rounds = 0;
+  for (;;) {
+    try {
+      const queue = readQueue();
+      const mine = queue.find((ticket) => isMine(ticket, owner));
+      if (!mine || mine.seq === queue[0].seq) {
+        const state = enter(owner, { mode });
+        if (holds(state))
+          return { outcome: 'granted', state, rounds, waitedMs: Date.now() - started };
+      } else {
+        const head = queue[0];
+        const verdict = judgeHead(head, settings, memo, ask);
+        // The ticket behind a removed one is looked at right away.
+        if (verdict.go && removeIfSame(head)) continue;
+        held = { head, ...verdict, place: queue.indexOf(mine) + 1, count: queue.length };
+        if (noted !== head.raw) {
+          noteAhead(owner, head);
+          noted = head.raw;
+        }
+      }
+    } catch {
+      // A queue that cannot be read or written this round is asked again in the next one.
+    }
+    const waitedMs = Date.now() - started;
+    if (waitedMs >= settings.sliceMs) return { outcome: 'slice', held, rounds, waitedMs };
+    if (rounds % 10 === 9 && !isAlive(owner.pid)) return { outcome: 'orphan', rounds, waitedMs };
+    await sleep(settings.pollMs);
+    rounds++;
+  }
+}
+
+const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+export function listed(files, shown = 8) {
+  const more = files.length > shown ? ` and ${files.length - shown} more` : '';
+  return `${files.slice(0, shown).join(', ')}${more}`;
+}
+
+// One clause on why the first ticket still holds the directory, for a message and for `ckit queue`.
+export function whyHeld({ turn, pending }) {
+  if (turn.state === 'gone')
+    return 'its process is gone; the next call of a waiting session removes it';
+  if (turn.state === 'open') {
+    const status = turn.status?.status;
+    if (status === 'waiting') return `waits for the user (${turn.status.waitingFor ?? 'a prompt'})`;
+    if (status === 'idle') return 'is starting a turn';
+    return status && status !== 'busy' ? `is at work (${status})` : 'is at work';
+  }
+  if (pending?.state === 'pending') {
+    const what =
+      pending.kind === 'unpushed'
+        ? `${count(pending.files.length, 'file')} it committed ${pending.files.length === 1 ? 'is' : 'are'} not on a remote yet`
+        : `${count(pending.files.length, 'file')} it changed ${pending.files.length === 1 ? 'is' : 'are'} not committed`;
+    return `is done, but ${what}: ${listed(pending.files)}`;
+  }
+  if (pending?.state === 'unknown')
+    return 'is done; git has not said yet whether its files are committed';
+  return 'is done; the next call of a waiting session lets it go';
+}

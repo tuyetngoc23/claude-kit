@@ -1,0 +1,424 @@
+// Run: node --test src/lib/grant.test.mjs
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+import {
+  admission,
+  blockedLimitMs,
+  blockedSample,
+  budget,
+  commandKey,
+  freeForJobs,
+  givesBack,
+  headroom,
+  isBatch,
+  killedAt,
+  labelOf,
+  machineCritical,
+  needFor,
+  nextGrant,
+  roomToGrow,
+  roomy,
+  shedVictim,
+  swapCredit,
+  trimTarget,
+  usedMB,
+  wantsMore,
+  yieldsTo,
+} from './grant.mjs';
+
+const MB = 1048576;
+
+describe('what a job is granted at its start', () => {
+  test('need is the highest measured run plus a margin, else the default of the label', () => {
+    const base = { baseMB: 3072, capMB: 8192 };
+    assert.equal(needFor({ ...base }), 3072);
+    assert.equal(needFor({ ...base, samples: [124, 3600, 157, 130, 3500] }), 4268);
+    assert.equal(needFor({ ...base, samples: [124] }), 271);
+    assert.equal(needFor({ ...base, samples: [3600], capMB: 4096 }), 4096);
+  });
+
+  test('a reserve raises the need but cannot push it below half of what was measured', () => {
+    const base = { baseMB: 2560, capMB: 8192 };
+    assert.equal(needFor({ ...base, reserveMB: 400 }), 400);
+    assert.equal(needFor({ ...base, reserveMB: 400, samples: [1100] }), 697);
+    assert.equal(needFor({ ...base, reserveMB: 3000, samples: [1100] }), 3000);
+    assert.equal(needFor({ ...base, reserveMB: 1 }), 128);
+  });
+
+  test('with reserve "base" a label that ran light never asks for less than its default', () => {
+    const base = { baseMB: 2560, capMB: 8192, samples: [300] };
+    assert.equal(needFor(base), 473);
+    assert.equal(needFor({ ...base, mode: 'base' }), 2560);
+  });
+
+  test('before its first measurement a label that stayed small under the old version asks for less', () => {
+    const base = { baseMB: 2560, capMB: 8192 };
+    assert.equal(needFor({ ...base, hintMB: 1050 }), 1336);
+    // The old peaks counted page cache: a high one is no reason to ask for more than the default.
+    assert.equal(needFor({ ...base, hintMB: 4500 }), 2560);
+    // A measurement of the command itself, a reserve and the "base" setting all come first.
+    assert.equal(needFor({ ...base, hintMB: 1050, samples: [1100] }), 1393);
+    assert.equal(needFor({ ...base, hintMB: 1050, reserveMB: 1500 }), 1500);
+    assert.equal(needFor({ ...base, hintMB: 1050, mode: 'base' }), 2560);
+    assert.deepEqual(budget('typecheck', { legacyPeakMB: 171 }), {
+      label: 'typecheck',
+      capMB: 2560,
+      needMB: 325,
+    });
+  });
+
+  test('the cap follows what a job really held and stays below the machine', () => {
+    assert.deepEqual(budget('build'), { label: 'build', capMB: 4096, needMB: 3072 });
+    assert.equal(budget('build', {}, [3900]).capMB, 4412);
+    assert.equal(budget('build', { cap: 4500 }, [3900]).capMB, 4500);
+    // What an older version measured keeps the cap where it was and never raises what is asked.
+    assert.deepEqual(budget('build', { legacyPeakMB: 4500 }), {
+      label: 'build',
+      capMB: 5012,
+      needMB: 3072,
+    });
+    assert.equal(budget('build', { cap: 99999999 }, [], 15720).capMB, 13672);
+    assert.equal(budget('build', { cap: 99999999, floorMB: 0 }, [], 15720).capMB, 15720);
+    assert.equal(budget('unheard-of').needMB, 1024);
+  });
+
+  test('a job is known by its program and what it is asked to do', () => {
+    assert.equal(
+      commandKey(['bash', '-c', 'cd app && CIRCLE_NODE_TOTAL=3 yarn build']),
+      'yarn build',
+    );
+    assert.equal(commandKey(['/bin/zsh', '-c', 'yarn build && yarn export']), 'yarn build');
+    assert.equal(commandKey(['sh', '-c', 'yarn build; yarn export']), 'yarn build');
+    // What a script exports first is not the job: the steps of one script differ after it.
+    const exported = `export PATH='/opt/node/bin':"$PATH" COREPACK_ENABLE_DOWNLOAD_PROMPT=0;`;
+    assert.equal(
+      commandKey(['sh', '-c', `${exported} corepack yarn@1.22.22 typecheck`]),
+      'corepack yarn@1.22.22 typecheck',
+    );
+    assert.equal(
+      commandKey(['sh', '-c', `${exported} CIRCLE_NODE_TOTAL=3 corepack yarn@1.22.22 build`]),
+      'corepack yarn@1.22.22 build',
+    );
+    assert.equal(commandKey(['sh', '-c', 'export NODE_ENV && ng test']), 'ng test');
+    assert.equal(commandKey(['sh', '-c', 'export A=1']), '?');
+    assert.equal(
+      commandKey([
+        '/usr/bin/node',
+        '/repo/node_modules/@angular/cli/bin/ng.js',
+        'build',
+        '--output-path=/tmp/x',
+      ]),
+      'node ng build',
+    );
+    assert.equal(
+      commandKey(['pnpm', 'exec', 'ngc', '-p', 'tsconfig.app.json', '--noEmit']),
+      'pnpm exec ngc',
+    );
+    assert.equal(commandKey(['npx', 'vitest', 'run', 'src/a.test.ts']), 'npx vitest run');
+    assert.equal(commandKey(['true']), 'true');
+    assert.equal(commandKey([]), '?');
+  });
+
+  test('a scope name ends in its label', () => {
+    assert.equal(labelOf('c243f7c4-chrome'), 'chrome');
+    assert.equal(labelOf('shared-s-serve'), 'serve');
+    assert.equal(labelOf('abcd1234-verify-build'), 'verify-build');
+    assert.equal(labelOf('abcd1234-custom'), 'custom');
+  });
+});
+
+describe('what is free for jobs', () => {
+  test('used memory leaves out the page cache and the reclaimable kernel caches', () => {
+    const stat = [
+      `anon ${2135 * MB}`,
+      `file ${240 * MB}`,
+      `shmem ${5 * MB}`,
+      `inactive_file ${150 * MB}`,
+      `active_file ${80 * MB}`,
+      `slab_reclaimable ${20 * MB}`,
+    ].join('\n');
+    assert.equal(usedMB(2405 * MB, stat), 2155);
+    assert.equal(usedMB(10 * MB, `inactive_file ${50 * MB}`), 0);
+  });
+
+  test('a job holds back its grant minus what it uses, however long it has run', () => {
+    assert.equal(headroom({ label: 'build', grantMB: 4096, usedMB: 3000 }), 1096);
+    const server = { label: 'serve', grantMB: 4200, usedMB: 2030, ageS: 4000 };
+    assert.equal(headroom({ ...server, managed: true }), 2170);
+    assert.equal(headroom({ label: 'build', grantMB: 1024, usedMB: 2000 }), 0);
+    assert.equal(headroom({ label: 'tests', reserveMB: 1500, currentMB: 500, plain: true }), 1000);
+  });
+
+  test('without a cgroup a long-running job stops holding back after its warm-up', () => {
+    const job = { label: 'serve', reserveMB: 2048, currentMB: 600, plain: true };
+    assert.equal(headroom({ ...job, ageS: 200 }), 1448);
+    assert.equal(headroom({ ...job, ageS: 400 }), 0);
+  });
+
+  test('a long-running job of an older ckit counts for one step of growth after its warm-up', () => {
+    const server = { label: 'serve', grantMB: 4200, capMB: 4200, usedMB: 1772, managed: false };
+    assert.equal(headroom({ ...server, ageS: 200 }), 2428);
+    assert.equal(headroom({ ...server, ageS: 400 }), 512);
+    assert.equal(headroom({ ...server, usedMB: 3000, ageS: 400 }), 750);
+    assert.equal(headroom({ ...server, usedMB: 4000, ageS: 400 }), 200);
+    assert.equal(headroom({ ...server, label: 'build', ageS: 400 }), 2428);
+  });
+
+  test('free for jobs counts the floor, the swap credit and every headroom', () => {
+    const running = [
+      { label: 'build', grantMB: 4500, usedMB: 3000 },
+      { label: 'chrome', grantMB: 1100, usedMB: 673 },
+      { label: 'serve', grantMB: 2900, usedMB: 2000 },
+    ];
+    assert.equal(freeForJobs({ availableMB: 565, running }), -4310);
+    assert.equal(freeForJobs({ availableMB: 6500, creditMB: 1900, running: [] }), 6352);
+    assert.equal(freeForJobs({ availableMB: null }), null);
+  });
+
+  test('swap credit is half the free swap, at most an eighth of the RAM', () => {
+    const machine = { swapTotalMB: 17900, totalMB: 15720 };
+    assert.equal(swapCredit({ ...machine, swapFreeMB: 14000 }), 1965);
+    assert.equal(swapCredit({ ...machine, swapFreeMB: 3000 }), 1500);
+    assert.equal(swapCredit({ ...machine, swapFreeMB: 14000, setting: 4000 }), 4000);
+    assert.equal(swapCredit({ ...machine, swapFreeMB: 14000, setting: 0 }), 0);
+  });
+
+  test('there is no swap credit while swap is short, absent or the machine stalls', () => {
+    assert.equal(swapCredit({ swapTotalMB: 1955, swapFreeMB: 100, totalMB: 15720 }), 0);
+    assert.equal(swapCredit({ swapTotalMB: 17900, swapFreeMB: 1000, totalMB: 15720 }), 0);
+    assert.equal(swapCredit({ swapTotalMB: 0, swapFreeMB: 0, totalMB: 15720 }), 0);
+    assert.equal(swapCredit({ swapTotalMB: null, swapFreeMB: null, totalMB: 15720 }), 0);
+    assert.equal(
+      swapCredit({ swapTotalMB: 17900, swapFreeMB: 14000, totalMB: 15720, some10: 12 }),
+      0,
+    );
+  });
+});
+
+describe('admission', () => {
+  test('a job starts when its need fits into what is free for jobs', () => {
+    const verdict = admission({ availableMB: 6000, needMB: 3000 });
+    assert.deepEqual(verdict, {
+      ok: true,
+      kind: '',
+      hopeless: false,
+      freeForJobsMB: 3952,
+      reason: '',
+    });
+    assert.equal(admission({ availableMB: 6000, needMB: 4000 }).ok, false);
+    assert.equal(admission({ availableMB: 6000, needMB: 4000, creditMB: 100 }).ok, true);
+    assert.equal(admission({ availableMB: null, needMB: 4000 }).ok, true);
+  });
+
+  test('says when waiting cannot help', () => {
+    const batch = [{ label: 'build', grantMB: 4096, usedMB: 3000 }];
+    const waits = admission({ availableMB: 3000, needMB: 3000, running: batch });
+    assert.equal(waits.ok, false);
+    assert.equal(waits.hopeless, false);
+    assert.match(waits.reason, /^needs 2\.9G, free for jobs -144M$/);
+    const old = [{ label: 'serve', grantMB: 4200, usedMB: 2030 }];
+    assert.equal(admission({ availableMB: 3000, needMB: 2900, running: old }).hopeless, true);
+    const mine = [{ label: 'serve', grantMB: 2600, usedMB: 2030, managed: true }];
+    assert.equal(admission({ availableMB: 3000, needMB: 2900, running: mine }).hopeless, false);
+    assert.equal(admission({ availableMB: 3000, needMB: 99999 }).hopeless, true);
+  });
+
+  test('jobs that have waited longer are served first', () => {
+    const verdict = admission({ availableMB: 6000, needMB: 1000, aheadMB: 3500 });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.hopeless, false);
+    assert.match(verdict.reason, /of which 3\.4G is kept for jobs that have waited longer/);
+    assert.equal(admission({ availableMB: 6000, needMB: 400, aheadMB: 3500 }).ok, true);
+  });
+
+  test('memory pressure holds every job back', () => {
+    const verdict = admission({ availableMB: 9000, needMB: 100, full10: 12 });
+    assert.equal(verdict.kind, 'pressure');
+    assert.equal(verdict.reason, 'memory pressure (full avg10 12%)');
+    assert.equal(givesBack([]), 0);
+  });
+
+  test('where the system gives its own verdict, no job starts while that is critical', () => {
+    const verdict = admission({ availableMB: 9000, needMB: 100, level: 'critical' });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.kind, 'pressure');
+    assert.equal(verdict.hopeless, false);
+    assert.equal(verdict.reason, 'memory pressure (the system reports it as critical)');
+    assert.equal(admission({ availableMB: 9000, needMB: 100, level: 'warning' }).ok, true);
+    assert.equal(admission({ availableMB: null, needMB: 100, level: 'normal' }).ok, true);
+  });
+});
+
+describe('a grant that follows the job', () => {
+  test('a job wants more when little of its grant is left', () => {
+    assert.equal(wantsMore({ grantMB: 3072, usedMB: 2500 }), false);
+    assert.equal(wantsMore({ grantMB: 3072, usedMB: 2700 }), true);
+    assert.equal(wantsMore({ grantMB: 512, usedMB: 300 }), false);
+    assert.equal(wantsMore({ grantMB: 512, usedMB: 400 }), true);
+    assert.equal(wantsMore({ grantMB: 128, usedMB: 40 }), false);
+    assert.equal(wantsMore({ grantMB: 128, usedMB: 100 }), true);
+  });
+
+  test('a grant grows by a quarter, at least 512 MB, up to the cap and to what is free', () => {
+    assert.equal(nextGrant({ grantMB: 400, capMB: 2500, freeMB: 5000 }), 912);
+    assert.equal(nextGrant({ grantMB: 3000, capMB: 4200, freeMB: 5000 }), 3750);
+    assert.equal(nextGrant({ grantMB: 4000, capMB: 4200, freeMB: 5000 }), 4200);
+    assert.equal(nextGrant({ grantMB: 4150, capMB: 4200, freeMB: 5000 }), 4200);
+    assert.equal(nextGrant({ grantMB: 3000, capMB: 4200, freeMB: 300 }), 3300);
+    assert.equal(nextGrant({ grantMB: 3000, capMB: 4200, freeMB: 100 }), null);
+    assert.equal(nextGrant({ grantMB: 3000, capMB: 4200, freeMB: -900 }), null);
+    assert.equal(nextGrant({ grantMB: 4200, capMB: 4200, freeMB: 5000 }), null);
+  });
+
+  test('a long-running job may take its steps a little out of the floor, a batch job may not', () => {
+    assert.equal(roomToGrow('serve', -200), 312);
+    assert.equal(roomToGrow('chrome', 0), 512);
+    assert.equal(roomToGrow('build', -200), -200);
+    assert.equal(
+      nextGrant({ grantMB: 2542, capMB: 4200, freeMB: roomToGrow('serve', -200) }),
+      2854,
+    );
+    assert.equal(
+      nextGrant({ grantMB: 2542, capMB: 4200, freeMB: roomToGrow('build', -200) }),
+      null,
+    );
+  });
+
+  test('a job that was held at its grant asks for the default of its label next time', () => {
+    assert.equal(blockedSample('build', 600), 3072);
+    assert.equal(blockedSample('build', 3500), 4012);
+    assert.equal(blockedSample('unheard-of', 300), 1024);
+  });
+
+  test('an unused long-running job makes way for a batch job that has waited a while', () => {
+    const now = 100_000;
+    const build = { label: 'build', hopeless: false, since: now - 20_000 };
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [build], now }), build);
+    assert.equal(yieldsTo({ idleSeconds: 30, waiters: [build], now }), null);
+    assert.equal(
+      yieldsTo({ idleSeconds: 70, waiters: [{ ...build, since: now - 5000 }], now }),
+      null,
+    );
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [{ ...build, hopeless: true }], now }), null);
+    assert.equal(
+      yieldsTo({ idleSeconds: 70, waiters: [{ ...build, label: 'chrome' }], now }),
+      null,
+    );
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [], now }), null);
+  });
+
+  test('a long-running job is trimmed to its use plus a margin that does not ask for more', () => {
+    assert.equal(roomy({ grantMB: 4200, usedMB: 2030 }), true);
+    assert.equal(roomy({ grantMB: 2600, usedMB: 2030 }), false);
+    const target = trimTarget({ grantMB: 4200, usedMB: 2030 });
+    assert.equal(target, 2542);
+    assert.equal(wantsMore({ grantMB: target, usedMB: 2030 }), false);
+    assert.equal(roomy({ grantMB: target, usedMB: 2030 }), false);
+    assert.equal(trimTarget({ grantMB: 2600, usedMB: 2030 }), null);
+    assert.equal(trimTarget({ grantMB: 2048, usedMB: 600 }), 1112);
+  });
+});
+
+describe('a machine that runs short', () => {
+  const full = { swapTotalMB: 1955, swapFreeMB: 0 };
+  const series = (values, extra = full, stepMs = 500) =>
+    values.map((availableMB, i) => ({ at: i * stepMs, availableMB, fullUs: 0, ...extra }));
+
+  test('is critical when little memory has been available for two seconds with swap full', () => {
+    assert.equal(machineCritical(series([565, 560, 555, 550, 545])), 'memory');
+    assert.equal(machineCritical(series([565, 560, 555])), null);
+    assert.equal(machineCritical(series([565, 560, 1500, 550, 545])), null);
+    const roomySwap = { swapTotalMB: 17900, swapFreeMB: 9000 };
+    assert.equal(machineCritical(series([565, 560, 555, 550, 545], roomySwap)), null);
+  });
+
+  test('is critical when memory falls fast towards nothing with swap full', () => {
+    assert.equal(machineCritical(series([2000, 1900, 1800, 1700, 1600])), 'falling');
+    assert.equal(machineCritical(series([2000, 1990, 1980, 1970, 1960])), null);
+    assert.equal(machineCritical(series([6000, 5000, 4000, 3000])), null);
+  });
+
+  test('is critical when everything stalls on memory below the floor', () => {
+    const stalling = (availableMB, sharePercent) =>
+      [0, 1000, 2000, 3000].map((at) => ({
+        at,
+        availableMB,
+        fullUs: at * 10 * sharePercent,
+        swapTotalMB: 17900,
+        swapFreeMB: 9000,
+      }));
+    assert.equal(machineCritical(stalling(1500, 20)), 'pressure');
+    assert.equal(machineCritical(stalling(1500, 5)), null);
+    assert.equal(machineCritical(stalling(5000, 60)), null);
+    assert.equal(machineCritical(stalling(5000, 60), { floorMB: 6000 }), 'pressure');
+  });
+
+  test('where swap cannot be read, low memory alone proves nothing', () => {
+    const unknown = { swapTotalMB: null, swapFreeMB: null };
+    assert.equal(machineCritical(series([300, 300, 300, 300, 300, 300], unknown)), null);
+    assert.equal(machineCritical([]), null);
+    assert.equal(machineCritical([{ at: 0, availableMB: null }]), null);
+  });
+
+  test('where the system gives its own verdict, three seconds of critical are the proof', () => {
+    const verdicts = (...levels) =>
+      levels.map((level, i) => ({ at: i * 1000, availableMB: null, level }));
+    const critical = Array(4).fill('critical');
+    assert.equal(machineCritical(verdicts(...critical)), 'critical');
+    assert.equal(machineCritical(verdicts(...critical.slice(1))), null);
+    assert.equal(machineCritical(verdicts('critical', 'warning', ...critical)), 'critical');
+    assert.equal(machineCritical(verdicts('critical', 'critical', 'warning', 'critical')), null);
+    assert.equal(machineCritical(verdicts(...Array(8).fill('warning'))), null);
+    assert.equal(machineCritical(verdicts(...critical, 'normal')), null);
+  });
+
+  test('a machine without any swap counts as one whose swap is full', () => {
+    const none = { swapTotalMB: 0, swapFreeMB: 0 };
+    assert.equal(machineCritical(series([565, 560, 555, 550, 545], none)), 'memory');
+  });
+
+  test('the job held at its grant is stopped first, then the youngest that can be run again', () => {
+    const jobs = [
+      { unit: 'serve', label: 'serve', grantMB: 2600, capMB: 4200, usedMB: 2030, bornMs: 100 },
+      { unit: 'old-build', label: 'build', grantMB: 4096, capMB: 4500, usedMB: 3000, bornMs: 200 },
+      { unit: 'tests', label: 'tests', grantMB: 2560, capMB: 3584, usedMB: 900, bornMs: 300 },
+      { unit: 'chrome', label: 'chrome', grantMB: 1100, capMB: 1536, usedMB: 700, bornMs: 400 },
+    ];
+    assert.equal(shedVictim(jobs).unit, 'tests');
+    const held = { ...jobs[1], usedMB: 4090 };
+    assert.equal(shedVictim([jobs[0], held, jobs[2], jobs[3]]).unit, 'old-build');
+    assert.equal(shedVictim([jobs[0], jobs[3]]).unit, 'chrome');
+    assert.equal(shedVictim([{ ...jobs[2], usedMB: 100 }]), null);
+    assert.equal(shedVictim([]), null);
+  });
+
+  test("a kill by the kernel is the cap's only when the job ran into its cap", () => {
+    const job = { grantMB: 4096, capMB: 4096, peakMB: 900 };
+    // A build starts with its grant at its cap: only the counters tell the two kills apart.
+    assert.equal(killedAt({ ...job, ownHits: 0 }), 'machine');
+    assert.equal(killedAt({ ...job, ownHits: 1 }), 'cap');
+    assert.equal(killedAt({ ...job, nearbyHits: 0 }), 'machine');
+    assert.equal(killedAt({ ...job, nearbyHits: 2 }), 'cap');
+    assert.equal(killedAt({ ...job, ownHits: 0, nearbyHits: 2 }), 'machine');
+    // Without a counter the grant decides, and what the job held close to its cap always does.
+    assert.equal(killedAt(job), 'cap');
+    assert.equal(killedAt({ ...job, grantMB: 2048 }), 'machine');
+    assert.equal(killedAt({ ...job, nearbyHits: 0, peakMB: 4040 }), 'cap');
+  });
+
+  test('batch labels are run again, the others are not, and a test is given up on sooner', () => {
+    assert.deepEqual(['typecheck', 'tests', 'build', 'verify-build'].map(isBatch), [
+      true,
+      true,
+      true,
+      true,
+    ]);
+    assert.deepEqual(['serve', 'chrome', 'install', 'default'].map(isBatch), [
+      false,
+      false,
+      false,
+      false,
+    ]);
+    assert.ok(blockedLimitMs('tests') < blockedLimitMs('build'));
+  });
+});

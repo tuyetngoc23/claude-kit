@@ -1,0 +1,289 @@
+// The session queue itself: holds a shell or edit call back until it is this session's turn in
+// the directory, and marks where a turn ends. hooks/session-queue.mjs loads it for each event.
+import fs from 'node:fs';
+import path from 'node:path';
+import { GIT_ROOT, QUEUE_DIR, ROOT } from '../src/lib/root.mjs';
+
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+// Every mode a config can name. A session in another mode is looked at only while it has a ticket.
+const QUEUE_MODES = new Set(['acceptEdits', 'auto', 'bypassPermissions', 'dontAsk']);
+const TICKET = /^\d+\.json$/;
+const STOP_GIT_MS = 5000;
+const STOP_RACE_MS = 2000;
+
+const HOLDER_NOTE = (waiting) =>
+  `session queue: ${plural(waiting, 'other session')} ${waiting === 1 ? 'waits' : 'wait'} for this directory. They start when this turn is over and the files this session changed are committed and pushed. If the user's message asked for git, commit and push your files when the work is done. If it did not, do not commit on your own: end your reply with one line that names the files left uncommitted.`;
+const KEEP_WAITING =
+  'session queue: this session still waits for its turn in this directory, and the call that was held back has not run. Make the same call again to keep its place: it waits and runs when the session ahead is done. Stop only if the user told you not to wait.';
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const print = (value) => process.stdout.write(JSON.stringify(value));
+const tell = (fields) => print({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } });
+
+function anyTicket() {
+  try {
+    return fs.readdirSync(path.join(QUEUE_DIR, 'tickets')).some((name) => TICKET.test(name));
+  } catch {
+    return false;
+  }
+}
+
+export async function run(input, env = process.env) {
+  const event = input?.hook_event_name;
+  if (event !== 'PreToolUse' && event !== 'Stop' && event !== 'StopFailure') return;
+  const ctx = await context(input, env);
+  if (!ctx) return;
+  if (event === 'PreToolUse') await before(input, ctx);
+  // A subagent's stop is not the end of the session's turn.
+  else if (!input.agent_id) await turnEnd(input, ctx);
+}
+
+// What every event needs, or null where the queue has nothing to do.
+async function context(input, env) {
+  if (env.CLAUDE_KIT_SESSION_QUEUE === 'off') return null;
+  // Most calls end here: nobody queues in this directory and this session would not either.
+  const candidate =
+    input.hook_event_name === 'PreToolUse' &&
+    (QUEUE_MODES.has(input.permission_mode) || env.CLAUDE_CODE_SESSION_ATTENDED === '0');
+  if (!candidate && !anyTicket()) return null;
+  const [{ loadConfig }, queue, { isSessionId }] = await Promise.all([
+    import('../src/lib/config.mjs'),
+    import('../src/lib/session-queue.mjs'),
+    import('../src/lib/manifest.mjs'),
+  ]);
+  const settings = queue.queueSettings(loadConfig().sessionQueue, env);
+  if (!settings.enabled) return null;
+  const owner = queue.ownerOf(isSessionId(input.session_id) ? input.session_id : null, env);
+  return owner.pid ? { env, settings, queue, owner } : null;
+}
+
+// A session that ends its turn after a "not yet" would never do what it was asked. Each
+// "not yet" earns one send-back, so a session that will not wait can still stop.
+function gaveUp(input, mine, head, { atOnce = true } = {}) {
+  const denied = mine?.data.denied;
+  if (!head || !denied?.prompt || mine.seq === head.seq) return false;
+  if (denied.prompt !== input.prompt_id) return false;
+  return !input.stop_hook_active || denied.at > lastStop(mine.data, atOnce);
+}
+
+// The stop before this one. Who asks later than the queue itself finds this stop marked
+// already: a mark that young is skipped.
+const lastStop = ({ closed = 0, closedBefore = 0 }, atOnce) =>
+  !atOnce && Date.now() - closed < STOP_RACE_MS ? closedBefore : closed;
+
+// Whether this stop is sent back. The session guard asks too: it forgets what the user's
+// message asked for when a turn ends, and a turn that goes on has not ended.
+export async function keepsTurn(input, env = process.env) {
+  if (input?.hook_event_name !== 'Stop' || input.agent_id) return false;
+  const ctx = await context(input, env);
+  if (!ctx) return false;
+  const tickets = ctx.queue.readQueue();
+  const mine = tickets.find((ticket) => ctx.queue.isMine(ticket, ctx.owner));
+  return gaveUp(input, mine, tickets[0], { atOnce: false });
+}
+
+async function before(input, ctx) {
+  const { env, settings, queue, owner } = ctx;
+  const tool = input.tool_name;
+  if (!EDIT_TOOLS.has(tool) && !SHELL_TOOLS.has(tool)) return;
+  const mode = input.permission_mode;
+  const takes = queue.takesPart(mode, settings, env);
+  const tickets = queue.readQueue();
+  const mine = tickets.find((ticket) => queue.isMine(ticket, owner));
+  if (!mine && !takes) return;
+  if (mine && mine.seq === tickets[0].seq) {
+    const state = queue.enter(owner, { mode, create: false });
+    if (queue.holds(state)) return holding(input, ctx, state, null);
+  }
+  if (!takes) {
+    // A session the user attends to again gives up its place and runs.
+    if (mine) queue.leave(owner);
+    return;
+  }
+  if (await looks(input, queue)) return;
+  let state = queue.enter(owner, { mode });
+  let held = null;
+  if (!queue.holds(state)) {
+    // Tickets of sessions that are done or gone are cleared before anything is held back.
+    const quick = await queue.waitForTurn(owner, { ...settings, sliceMs: 0 }, { mode });
+    if (quick.outcome === 'granted') state = { ...quick.state, created: state.created };
+    held = quick.held ?? null;
+  }
+  if (queue.holds(state)) return holding(input, ctx, state, null);
+  return waiting(input, ctx, state, held);
+}
+
+async function looks(input, queue) {
+  const cwd = input.cwd || ROOT;
+  const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+  if (EDIT_TOOLS.has(input.tool_name)) return !queue.ownPath(target, { cwd });
+  const { looksOnly } = await import('../src/lib/session-queue-lookup.mjs');
+  return looksOnly(input.tool_name, input.tool_input, { cwd });
+}
+
+// This session holds the directory. One that just got it after a wait is told what changed; one
+// that others wait for is told so once in a turn.
+async function holding(input, ctx, state, waited) {
+  const { settings, queue, owner } = ctx;
+  const waitedHere = (waited?.rounds ?? 0) > 0;
+  const fresh = state.grantedNow && state.mine.data.ahead?.length > 0;
+  if (waitedHere || fresh) {
+    const out = {};
+    if (fresh) out.additionalContext = grantText(queue, state.mine.data);
+    // The session guard judged this call when it was made; the wait may have overtaken that.
+    const stricter = waitedHere ? await afterWait(input, owner).catch(() => null) : null;
+    if (stricter)
+      Object.assign(out, {
+        permissionDecision: stricter.decision,
+        permissionDecisionReason: stricter.reason,
+      });
+    if (fresh || stricter) tell(out);
+    return;
+  }
+  if (state.count < 2 || settings.release !== 'pushed' || !GIT_ROOT || input.agent_id) return;
+  const turn = input.prompt_id ?? 'turn';
+  if (state.mine.data.told === turn) return;
+  queue.mark(owner, { told: turn });
+  tell({ additionalContext: HOLDER_NOTE(state.count - 1) });
+}
+
+async function waiting(input, ctx, state, held) {
+  const { settings, queue, owner } = ctx;
+  const head = held?.head ?? state.head;
+  // A Claude started from the shell of the session that holds the directory works for it.
+  if (head && queue.runsUnder(owner.pid, head.data.pid)) {
+    queue.leave(owner);
+    return;
+  }
+  if (SHELL_TOOLS.has(input.tool_name)) {
+    const judged = await judge(input, owner.sessionId).catch(() => null);
+    // What the session guard refuses anyway is not worth a wait, nor a place in the queue.
+    if (judged?.verdict.decision === 'deny') {
+      if (state.created) queue.leave(owner);
+      return;
+    }
+  }
+  // Calls of one message come one after the other: the ones behind a call that was sent back
+  // go back at once, or the model would hear of the first only after a wait for each.
+  const started = Math.min(Date.now(), performance.timeOrigin);
+  const denied = state.mine.data.denied;
+  if (denied && started - denied.at < settings.stickyMs)
+    return deny(denyText(queue, held, settings));
+  const waited = await queue.waitForTurn(owner, settings, { mode: input.permission_mode });
+  if (waited.outcome === 'granted') return holding(input, ctx, waited.state, waited);
+  // Nobody is left to hear the answer of a hook whose Claude process has ended.
+  if (waited.outcome === 'orphan') return;
+  queue.mark(owner, { denied: { at: Date.now(), prompt: input.prompt_id ?? null } });
+  deny(denyText(queue, waited.held ?? held, settings));
+}
+
+const deny = (reason) => tell({ permissionDecision: 'deny', permissionDecisionReason: reason });
+
+function denyText(queue, held, settings) {
+  const who = held
+    ? `${queue.labelOf(held.head, held.turn.status)} ${queue.whyHeld(held)}`
+    : 'another session holds this directory';
+  const place = held ? ` This session is number ${held.place} of ${held.count} in the queue.` : '';
+  const rule =
+    settings.release === 'pushed' && GIT_ROOT
+      ? 'it runs once the session ahead is done and its work is committed and pushed'
+      : 'it runs once the turn of the session ahead is over';
+  return `session queue: not this session's turn yet. ${who}.${place} This is a wait, not a refusal, and it can come back many times over hours: make the same call again each time, at once, without counting the rounds and without reporting back, because a turn that ends here leaves the user's request undone; ${rule}. Reading and searching are not held back. Do not make the change another way. Only the user can let this session pass (\`ckit queue release\`).`;
+}
+
+function span(ms) {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return `${Math.max(1, Math.round(ms / 1000))} s`;
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+function grantText(queue, data) {
+  const files = queue.changedSince(data.seen);
+  const changed = files.length
+    ? `Files changed in the meantime: ${queue.listed(files, 20)}. Read`
+    : 'The working tree may have changed in the meantime: read';
+  return `session queue: this session waited ${span(Date.now() - data.at)} for ${data.ahead.join(', ')} and now holds this directory. ${changed} a file again before you edit it, because what you read before the wait may be out of date.`;
+}
+
+async function judge(input, sessionId) {
+  const [{ gitPolicy, judgeShell }, { readManifest }, { aliasLookup }] = await Promise.all([
+    import('../src/lib/install-gate.mjs'),
+    import('../src/lib/manifest.mjs'),
+    import('../src/lib/shell-aliases.mjs'),
+  ]);
+  const command = input.tool_input?.command ?? '';
+  const options = {
+    cwd: input.cwd || ROOT,
+    manifest: new Set(sessionId ? readManifest(sessionId) : []),
+    dialect: input.tool_name === 'PowerShell' ? 'powershell' : 'bash',
+    git: gitPolicy(),
+    aliases: aliasLookup(),
+  };
+  const asked = { ...options, mode: input.permission_mode, note: input.tool_input?.description };
+  const who = {
+    sessionId,
+    agent: Boolean(input.agent_id),
+    promptId: input.prompt_id,
+    transcriptPath: input.transcript_path,
+  };
+  return { command, options, verdict: await judgeShell(command, asked, who) };
+}
+
+// After a wait: the content a file had before this session touched it is taken again, and a
+// line that writes with git is judged again. Returns a verdict only when it is a stricter one.
+async function afterWait(input, owner) {
+  const { baselineFile, readManifest, saveBaseline } = await import('../src/lib/manifest.mjs');
+  const id = owner.sessionId;
+  const known = new Set(id ? readManifest(id) : []);
+  const retake = (rels) => {
+    // A file this session changed before keeps the content from before that change.
+    for (const rel of id ? rels.filter((entry) => !known.has(entry)) : []) {
+      fs.rmSync(baselineFile(id, rel), { force: true });
+      saveBaseline(id, rel);
+    }
+  };
+  if (EDIT_TOOLS.has(input.tool_name)) {
+    const { ownPath } = await import('../src/lib/session-queue.mjs');
+    const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+    const rel = ownPath(target, { cwd: input.cwd || ROOT });
+    retake(rel ? [rel] : []);
+    return null;
+  }
+  const { command, options, verdict } = await judge(input, id);
+  retake(verdict.writes ?? []);
+  if (options.git !== 'working-branches') return null;
+  const { evaluateCommand } = await import('../src/lib/policy.mjs');
+  let gitWrite = false;
+  const gitRules = () => {
+    gitWrite = true;
+    return { decision: 'deny', reason: '' };
+  };
+  evaluateCommand(command, { ...options, gitRules });
+  return gitWrite && ['deny', 'ask'].includes(verdict.decision) ? verdict : null;
+}
+
+async function turnEnd(input, { settings, queue, owner }) {
+  const tickets = queue.readQueue();
+  const mine = tickets.find((ticket) => queue.isMine(ticket, owner));
+  if (!mine) return;
+  const stops = { closed: Date.now(), closedBefore: mine.data.closed ?? 0 };
+  queue.mark(owner, stops, { keepTime: true });
+  if (input.hook_event_name !== 'Stop') return;
+  if (mine.seq !== tickets[0].seq) {
+    if (gaveUp(input, mine, tickets[0])) print({ decision: 'block', reason: KEEP_WAITING });
+    return;
+  }
+  if (tickets.length < 2 || settings.release !== 'pushed' || !GIT_ROOT) return;
+  const files = queue.pendingFiles(mine);
+  if (!files.length) return;
+  const { pendingWork } = await import('../src/lib/session-queue-git.mjs');
+  const pending = pendingWork(ROOT, files, { timeoutMs: STOP_GIT_MS });
+  if (pending.state !== 'pending') return;
+  const waiting = tickets.length - 1;
+  const left = pending.kind === 'unpushed' ? 'committed but not pushed' : 'not committed';
+  // For the user, not for Claude: whether to commit is theirs to decide.
+  print({
+    systemMessage: `ckit queue: ${plural(waiting, 'session')} ${waiting === 1 ? 'waits' : 'wait'} for this one, which leaves ${plural(pending.files.length, 'file')} ${left}: ${queue.listed(pending.files)}. Ask it to commit and push, do it yourself, or let the next session start with \`ckit queue release\`.`,
+  });
+}

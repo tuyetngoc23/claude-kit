@@ -1,0 +1,27 @@
+{
+  "$comment": "ckit project config for a Vite / React / Storybook package. Every key is optional. Stored under ~/.config/claude-kit/, never in the repository: projects/<hash>.json for one checkout, repos/<repo-hash>.json (ckit config init --shared) for every clone of the repository.",
+  "adapter": "vite",
+  "size": { "limit": 800 },
+  "lint": { "enabled": "auto" },
+  "i18n": { "files": ["src/i18n/locales/{lang}/{ns}.json"] },
+  "typecheck": {
+    "tsconfig": null,
+    "before": null,
+    "$comment": "set \"before\" to the command that generates files tsc needs, e.g. \"bun run routes:generate\""
+  },
+  "tests": {
+    "runner": "auto",
+    "command": null,
+    "$comment": "runner auto picks vitest or jest; command overrides it, {files} expands to the changed files"
+  },
+  "build": {
+    "command": "auto",
+    "$comment": "e.g. \"storybook build -o {outDir}\" for a Storybook library"
+  },
+  "reuse": { "roots": ["src"], "featureRoot": "src/features" },
+  "policy": {
+    "git": "working-branches",
+    "protectedBranches": [],
+    "$comment": "protectedBranches adds this repository's own protected names to the built-in ones, e.g. [\"hotfix/*\", \"qa\"]; git \"readonly\" refuses every git write"
+  }
+}

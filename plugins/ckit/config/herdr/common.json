@@ -1,0 +1,22 @@
+{
+  "keys": {
+    "ui.status_indicators": "symbols",
+    "ui.agent_panel_sort": "priority",
+    "ui.toast.delivery": "system",
+    "theme.name": "catppuccin",
+    "theme.auto_switch": false
+  },
+  "ansi": {
+    "theme.name": "terminal"
+  },
+  "rules": {
+    "wait": [
+      { "starts_with": "🔐", "fg": "#f38ba8", "bold": true },
+      { "starts_with": "📋", "fg": "#cba6f7", "bold": true },
+      { "starts_with": "❓", "fg": "#fab387", "bold": true },
+      { "starts_with": "💬", "fg": "#fab387" },
+      { "starts_with": "⏳", "fg": "#f9e2af" },
+      { "starts_with": "⏰", "fg": "#89dceb" }
+    ]
+  }
+}
