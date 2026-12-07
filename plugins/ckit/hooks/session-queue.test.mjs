@@ -308,7 +308,8 @@ describe('session queue: waiting', () => {
     recordChanges(A, ['src/a.ts']);
     const b = await claude(B);
     const waiting = start(b, edit(b), { env });
-    await pause(300);
+    // Not a fixed pause: where `ps` answers late, the hook has not looked at the queue by then.
+    assert.equal(await until(() => ticketOf(b)?.data.ahead), true);
     assert.equal(waiting.running(), true);
     setStatus(a, 'idle');
     const result = await waiting.done;
@@ -330,7 +331,7 @@ describe('session queue: waiting', () => {
     const turn = { prompt_id: 'prompt-2', transcript_path: transcript };
     const line = bash(b, 'echo 5 > src/b.ts && git add src/b.ts', turn);
     const waiting = start(b, line, { env: { ...long.env, CLAUDE_KIT_CONFIG: config } });
-    await pause(300);
+    assert.equal(await until(() => ticketOf(b)?.data.ahead), true);
     assert.equal(waiting.running(), true);
     setStatus(a, 'idle');
     const answer = told(await waiting.done);

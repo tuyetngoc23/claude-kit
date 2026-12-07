@@ -230,7 +230,10 @@ describe('side by side: two sessions in one directory', () => {
 
   test('a wait that outlasts the slice comes back as "not yet", and other files still pass', async () => {
     const { a, b } = await pair();
-    const back = await call(b, edit(b, 'src/a.ts'));
+    // This slice outlasts one look at the other session also where `ps` answers late: only a
+    // hook that stays notes its wait, and the last call of this test tells of that wait.
+    const slice = { env: { CLAUDE_KIT_QUEUE_WAIT_MS: '2500' } };
+    const back = await call(b, edit(b, 'src/a.ts'), slice);
     assert.ok(denied(back));
     assert.match(
       reason(back),
