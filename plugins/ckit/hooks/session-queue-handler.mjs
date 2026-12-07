@@ -14,7 +14,7 @@ const STOP_RACE_MS = 2000;
 
 const HOLDER_NOTE = (waiting) =>
   `session queue: ${plural(waiting, 'other session')} ${waiting === 1 ? 'waits' : 'wait'} for this directory. They start when this turn is over and the files this session changed are committed and pushed. If the user's message asked for git, commit and push your files when the work is done. If it did not, do not commit on your own: end your reply with one line that names the files left uncommitted.`;
-const KEEP_WAITING =
+export const KEEP_WAITING =
   'session queue: this session still waits for its turn in this directory, and the call that was held back has not run. Make the same call again to keep its place: it waits and runs when the session ahead is done. Stop only if the user told you not to wait.';
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -34,6 +34,8 @@ export async function run(input, env = process.env) {
   if (event !== 'PreToolUse' && event !== 'Stop' && event !== 'StopFailure') return;
   const ctx = await context(input, env);
   if (!ctx) return;
+  // Sessions that work side by side follow rules of their own, loaded only where they apply.
+  if (ctx.settings.lanes > 1) return (await import('./session-queue-side.mjs')).run(input, ctx);
   if (event === 'PreToolUse') await before(input, ctx);
   // A subagent's stop is not the end of the session's turn.
   else if (!input.agent_id) await turnEnd(input, ctx);
@@ -58,11 +60,11 @@ async function context(input, env) {
   return owner.pid ? { env, settings, queue, owner } : null;
 }
 
-// A session that ends its turn after a "not yet" would never do what it was asked. Each
-// "not yet" earns one send-back, so a session that will not wait can still stop.
-function gaveUp(input, mine, head, { atOnce = true } = {}) {
+// A session that ends its turn after a "not yet" would never do what it was asked: each one
+// earns a send-back. With `lanes` above 1 a call of a session that works here is held back too.
+export function gaveUp(input, mine, head, { atOnce = true, lanes = 1 } = {}) {
   const denied = mine?.data.denied;
-  if (!head || !denied?.prompt || mine.seq === head.seq) return false;
+  if (!head || !denied?.prompt || (lanes === 1 && mine.seq === head.seq)) return false;
   if (denied.prompt !== input.prompt_id) return false;
   return !input.stop_hook_active || denied.at > lastStop(mine.data, atOnce);
 }
@@ -80,7 +82,7 @@ export async function keepsTurn(input, env = process.env) {
   if (!ctx) return false;
   const tickets = ctx.queue.readQueue();
   const mine = tickets.find((ticket) => ctx.queue.isMine(ticket, ctx.owner));
-  return gaveUp(input, mine, tickets[0], { atOnce: false });
+  return gaveUp(input, mine, tickets[0], { atOnce: false, lanes: ctx.settings.lanes });
 }
 
 async function before(input, ctx) {
@@ -206,7 +208,7 @@ function grantText(queue, data) {
   return `session queue: this session waited ${span(Date.now() - data.at)} for ${data.ahead.join(', ')} and now holds this directory. ${changed} a file again before you edit it, because what you read before the wait may be out of date.`;
 }
 
-async function judge(input, sessionId) {
+export async function judge(input, sessionId) {
   const [{ gitPolicy, judgeShell }, { readManifest }, { aliasLookup }] = await Promise.all([
     import('../src/lib/install-gate.mjs'),
     import('../src/lib/manifest.mjs'),
@@ -232,7 +234,7 @@ async function judge(input, sessionId) {
 
 // After a wait: the content a file had before this session touched it is taken again, and a
 // line that writes with git is judged again. Returns a verdict only when it is a stricter one.
-async function afterWait(input, owner) {
+export async function afterWait(input, owner) {
   const { baselineFile, readManifest, saveBaseline } = await import('../src/lib/manifest.mjs');
   const id = owner.sessionId;
   const known = new Set(id ? readManifest(id) : []);

@@ -100,6 +100,7 @@ export const DEFAULTS = {
     release: 'pushed',
     modes: ['acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'],
     waitMinutes: 45,
+    sideBySide: 2,
   },
   // What `ckit cache clean` may remove, and after how many days without use a leftover counts
   // as unused. A value below the floor of a group (1 day, plugins 14) is raised to it.

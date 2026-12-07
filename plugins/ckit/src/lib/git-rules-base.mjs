@@ -73,29 +73,69 @@ function coverage(word, prefix) {
   return new RegExp(`^${body}(?:/.*)?$`, 'i');
 }
 
-// Asks when a command would take in files that another active session works on. `candidates`
-// lists what the command can reach at all; `words` narrows that to its pathspecs.
-export function shared(ctx, what, candidates, words = []) {
-  const foreign = ctx.foreign();
-  if (!foreign.length) return null;
+// Which of `files` a command takes in, or null when that cannot be listed. `candidates` lists
+// what the command can reach at all; `words` narrows that to its pathspecs.
+function reach(ctx, files, candidates, words) {
   const listed = candidates();
   if (!listed) {
     ctx.notes.listing = true;
-    return ask(
-      `ckit could not list the files that ${what} would take in, so it cannot tell whether files of another session are among them.`,
-    );
+    return null;
   }
   const present = new Set(listed.map((file) => file.toLowerCase()));
   const patterns = words.map((word) => coverage(word, ctx.prefix));
-  const taken = foreign.filter(
+  return files.filter(
     (file) =>
       present.has(file.toLowerCase()) &&
       (!patterns.length || patterns.some((pattern) => !pattern || pattern.test(file))),
   );
+}
+
+const unlisted = (what, whose) =>
+  ask(
+    `ckit could not list the files that ${what} would take in, so it cannot tell whether ${whose} are among them.`,
+  );
+const some = (files) =>
+  `${files.slice(0, SHOWN).join(', ')}${files.length > SHOWN ? ` and ${files.length - SHOWN} more` : ''}`;
+const short = (ids) => [...new Set(ids.map((id) => id.slice(0, 8)))].join(', ');
+
+// Asks when a command would take in files that another active session works on.
+export function shared(ctx, what, candidates, words = []) {
+  const foreign = ctx.foreign();
+  if (!foreign.length) return null;
+  const taken = reach(ctx, foreign, candidates, words);
+  if (!taken) return unlisted(what, 'files of another session');
   if (!taken.length) return null;
-  const more = taken.length > SHOWN ? ` and ${taken.length - SHOWN} more` : '';
   return ask(
-    `${what} would take in files that another active session is working on: ${taken.slice(0, SHOWN).join(', ')}${more}. Name your own files instead.`,
+    `${what} would take in files that another active session is working on: ${some(taken)}. Name your own files instead.`,
+  );
+}
+
+// Asks when a command would take a whole file that holds uncommitted changes of two sessions.
+// `index`: it takes the index, where `ckit stage` may have put this session's part alone.
+export function partly(ctx, what, candidates, words = [], { index = false } = {}) {
+  const mixed = (ctx.mixed?.() ?? []).filter((entry) => !(index && entry.staged));
+  if (!mixed.length) return null;
+  const files = mixed.map((entry) => entry.file);
+  const taken = reach(ctx, files, candidates, words);
+  if (!taken) return unlisted(what, 'files with changes of two sessions');
+  if (!taken.length) return null;
+  const others = mixed
+    .filter((entry) => taken.includes(entry.file))
+    .flatMap((entry) => entry.others);
+  return ask(
+    `${what} would take in ${some(taken)} as a whole, with the uncommitted changes that session ${short(others)} made there beside this session's own. \`ckit stage\` stages only this session's part; then commit with \`git commit -m "…"\` and no file names.`,
+  );
+}
+
+// Asks when a commit of the index would take in what another session staged for itself.
+export function othersStage(ctx, candidates) {
+  const stage = ctx.othersStage?.();
+  if (!stage?.files.length) return null;
+  const taken = reach(ctx, stage.files, candidates, []);
+  if (!taken) return unlisted('git commit', 'files another session staged');
+  if (!taken.length) return null;
+  return ask(
+    `git commit would take in what session ${short([stage.by])} staged with \`ckit stage\` and has not committed yet: ${some(taken)}. Let that session commit first, then run \`ckit stage\` again.`,
   );
 }
 

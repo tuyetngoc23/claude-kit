@@ -872,7 +872,7 @@ function ckitCommand(args, cmd, state) {
   if (index < 0 || args[index].dynamic) return;
   const [sub, rest] = [args[index].text, args.slice(index + 1)];
   if (sub === 'guard' || sub === 'serve') guardRunner(rest, cmd, state, sub === 'serve');
-  const verdict = consentVerdict(sub, rest);
+  const verdict = consentVerdict(sub, rest, state);
   if (!verdict) return;
   state.consent = true;
   // `final`: what the command does cannot be undone, so only the user's own answer will do.

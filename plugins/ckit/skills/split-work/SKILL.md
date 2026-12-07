@@ -37,6 +37,7 @@ The user approves the split together with the plan, not afterwards. Write down:
 Before the first agent starts:
 
 - `git status --porcelain`, and `ckit reuse --all` for what other sessions have in progress in the same files.
+- `ckit queue`: when another session works in this directory, a worker's call on a file that session changed in its open turn waits until that turn is over. Keep such a file out of the parts, or build that part last.
 - Whether the type-check and the tests of the areas you are about to change pass now, or where they already fail. A failure after the split is then not blamed on the wrong part.
 
 ## 3. Start the workers

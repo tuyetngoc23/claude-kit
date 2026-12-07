@@ -129,6 +129,36 @@ describe('pendingWork', () => {
     assert.equal(pendingWork(local, ['src/a.ts']).kind, 'uncommitted');
   });
 
+  test('a file two sessions changed waits only for those that still have a part in it', () => {
+    write(dir, 'src/a.ts', 'export const a = 4;\n');
+    write(dir, 'src/b.ts', 'export const b = 4;\n');
+    const asked = [];
+    // The ledger of src/a.ts: `one` has a part left in it, `two` has not; src/b.ts has none.
+    const ledger = (rel, sessions) => {
+      asked.push(rel);
+      return rel === 'src/a.ts' ? sessions.includes('one') : null;
+    };
+    try {
+      const files = ['src/a.ts', 'src/b.ts'];
+      assert.deepEqual(pendingWork(dir, files, { sessions: ['one'], ledger }).files, files);
+      assert.deepEqual(pendingWork(dir, files, { sessions: ['two'], ledger }).files, ['src/b.ts']);
+      assert.deepEqual(pendingWork(dir, ['src/a.ts'], { sessions: ['two'], ledger }), {
+        state: 'clear',
+      });
+      assert.deepEqual(asked, ['src/a.ts', 'src/b.ts', 'src/a.ts', 'src/b.ts', 'src/a.ts']);
+      // Without the sessions nobody is asked, and a ledger that fails says nothing.
+      assert.deepEqual(pendingWork(dir, ['src/a.ts'], { ledger }).files, ['src/a.ts']);
+      const broken = () => {
+        throw new Error('unreadable');
+      };
+      const kept = pendingWork(dir, ['src/a.ts'], { sessions: ['two'], ledger: broken });
+      assert.deepEqual(kept.files, ['src/a.ts']);
+      assert.equal(asked.length, 5);
+    } finally {
+      git(dir, 'checkout', '-q', '--', '.');
+    }
+  });
+
   test('git that fails is an error, git that does not answer in time is unknown', () => {
     const plain = path.join(base, 'plain');
     fs.mkdirSync(plain);

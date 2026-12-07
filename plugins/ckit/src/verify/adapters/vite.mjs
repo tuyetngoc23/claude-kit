@@ -4,6 +4,7 @@ import path from 'node:path';
 import { binPath, resolveFrom } from '../../lib/project.mjs';
 import { packageJson, ROOT, toPosix } from '../../lib/root.mjs';
 import { compilerFor } from '../../lib/typescript.mjs';
+import { extraRoots } from '../overlay.mjs';
 import {
   buildErrors,
   changedSources,
@@ -85,8 +86,10 @@ export const vite = {
     };
   },
 
-  async types({ entries, dir, config, dryRun }) {
-    const roots = changedSources(entries, dir, /\.(ts|tsx|mts|cts)$/).map((entry) => entry.abs);
+  async types({ entries, dir, config, dryRun, overlay = null, also = [] }) {
+    const own = changedSources(entries, dir, /\.(ts|tsx|mts|cts)$/).map((entry) => entry.abs);
+    const extra = extraRoots(also, own, dir, /\.(ts|tsx|mts|cts)$/);
+    const roots = [...own, ...extra];
     if (!roots.length) return skipped('no TypeScript changes');
     const tsconfig =
       (config.typecheck.tsconfig && path.resolve(dir, config.typecheck.tsconfig)) ||
@@ -115,14 +118,17 @@ export const vite = {
       mode += `, after \`${before}\``;
     }
     const ts = found.module;
-    const diagnostics = typescriptDiagnostics(ts, roots, tsconfig);
-    const errors = collectErrors(ts, diagnostics, new Set(roots.map((f) => path.resolve(f))));
+    const diagnostics = typescriptDiagnostics(ts, roots, tsconfig, overlay);
+    const errors = collectErrors(ts, diagnostics, new Set(own.map((f) => path.resolve(f))));
+    const others = collectErrors(ts, diagnostics, new Set(extra.map((f) => path.resolve(f))));
     if (!before && errors.some((e) => /Cannot find module '.*\.gen'|routeTree\.gen/.test(e)))
       errors.push(
         'hint: a generated file is missing; set typecheck.before to the generator command in the ckit project config',
       );
     return {
       errors,
+      also: others,
+      extra: extra.length,
       mode,
       files: roots.length,
       seconds: ((Date.now() - started) / 1000).toFixed(1),

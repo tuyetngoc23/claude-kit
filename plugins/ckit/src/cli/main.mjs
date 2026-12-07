@@ -18,6 +18,8 @@ const COMMANDS = {
   herdr:
     "Apply ckit's herdr profile (sidebar rows, wait labels, session restore): status, apply, off",
   queue: 'Show which sessions take turns in this directory and why one waits; release',
+  stage: "Stage what this session changed, and of a shared file only this session's part; --check",
+  draft: 'Make a change in several steps in copies, put it into the files in one go; take, put',
   policy: 'Show how the session guard would judge a shell command',
   timing: 'Show where the time of a session went: model, tools, agents, waiting for you',
   usage: 'Show where the tokens went: by day, model, effort and mode, agents, context, plans',

@@ -9,6 +9,7 @@ import { checkComments } from '../verify/comments.mjs';
 import { checkFormat, groupByPackage, label } from '../verify/format.mjs';
 import { checkI18n } from '../verify/i18n.mjs';
 import { checkLint } from '../verify/lint.mjs';
+import { crossCheck, othersWork } from '../verify/others.mjs';
 import { checkSize } from '../verify/size.mjs';
 import { rerunUnderGuard } from './rerun.mjs';
 
@@ -69,6 +70,9 @@ export async function run(argv) {
     adapterDefaults: detectAdapter(ROOT, base).defaults(ROOT, base),
   });
   report.section('reuse', ...(await reuseSection(options, entries, rootConfig)));
+  // The uncommitted files of other sessions are type-checked along: an extra, never a reason to stop.
+  const others = options.dryRun ? null : await othersWork(options.sessionId).catch(() => null);
+  options.also = others?.files.length ? others : null;
   for (const pkg of groups) {
     const scope = multi ? ` (${pkg.tag})` : '';
     await adapterSection(`types${scope}`, pkg, 'types', options, report, true);
@@ -163,28 +167,42 @@ async function cheapChecks({ group, config, tag }, report, options, multi) {
 }
 
 async function adapterSection(name, pkg, step, options, report, failOnErrors) {
-  let result;
-  try {
-    result = await pkg.adapter[step]({
+  // A file this session deleted counts too: another session may still import it.
+  const typed = pkg.group.some((entry) => /\.(ts|tsx|mts|cts|html)$/.test(entry.rel));
+  const also = step === 'types' && typed ? (options.also?.files ?? []) : [];
+  const ask = (overlay = null) =>
+    pkg.adapter[step]({
       entries: pkg.group,
       dir: pkg.dir,
       config: pkg.config,
       sessionId: options.sessionId,
       dryRun: options.dryRun,
+      also,
+      overlay,
     });
+  let result;
+  try {
+    result = await ask();
   } catch (error) {
     report.section(name, 'warn', `failed: ${firstLine(error.message)}`);
     return;
   }
   if (result.skipped) return report.section(name, 'skip', result.skipped);
   if (options.dryRun) return report.section(name, 'dry-run', '', result.commands ?? []);
-  if (step === 'types')
-    return report.section(
+  if (step === 'types') {
+    report.section(
       name,
       result.errors.length ? 'FAIL' : 'ok',
       `${result.mode}; ${result.files} root file(s), ${result.seconds}s`,
       result.errors,
     );
+    if (!result.extra) return;
+    const found = { errors: result.also ?? [], checked: result.extra, entries: pkg.group };
+    const sections = await crossCheck({ ...found, others: options.also, again: ask });
+    for (const { status, detail, items } of sections)
+      report.section(name.replace('types', 'other sessions'), status, detail, items);
+    return;
+  }
   if (step === 'tests')
     return report.section(
       name,

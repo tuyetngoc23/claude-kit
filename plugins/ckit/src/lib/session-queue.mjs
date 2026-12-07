@@ -22,6 +22,10 @@ const BOOT_SLACK_MS = 60_000;
 const GARBAGE_MS = 2000;
 const GIT_MS = 3000;
 const GIT_SLOW_MS = 30_000;
+// A command that needs the directory to itself keeps the others out for at most this long, and
+// a session that was sent back while it waited for that has this long to make the call again.
+const WIDE_MS = 30 * 60_000;
+const WIDE_RETRY_MS = 5 * 60_000;
 
 const positive = (value) => (Number(value) > 0 ? Number(value) : null);
 
@@ -40,6 +44,8 @@ export function queueSettings(raw = {}, env = process.env) {
     gitEveryMs: pollMs * 20,
     watchMs: pollMs * 20,
     stickyMs: pollMs * 4,
+    // How many sessions work in the directory at the same time (`sideBySide`).
+    lanes: Number(raw?.sideBySide) === 2 ? 2 : 1,
   };
 }
 
@@ -113,7 +119,7 @@ export function readQueue() {
     .sort((a, b) => a.seq - b.seq);
 }
 
-function inGate(work) {
+export function inGate(work) {
   fs.mkdirSync(TICKETS_DIR, { recursive: true, mode: 0o700 });
   const done = gatedWait(GATE, work);
   if (!done) throw new Error('the gate of the session queue stayed busy');
@@ -124,6 +130,16 @@ function replace(ticket, data) {
   const tmp = `${ticket.file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data));
   fs.renameSync(tmp, ticket.file);
+  return readTicket(ticket.file, ticket.seq);
+}
+
+// Writes new data into a ticket; call it inside the gate. `keepTime` leaves the time of the
+// owner's last work as it was: a note made for a ticket is no work of its owner.
+export function rewrite(ticket, data, { keepTime = false } = {}) {
+  const next = replace(ticket, data);
+  if (!keepTime) return next;
+  const then = new Date(ticket.mtimeMs);
+  fs.utimesSync(ticket.file, then, then);
   return readTicket(ticket.file, ticket.seq);
 }
 
@@ -177,7 +193,7 @@ function create(owner, mode) {
 
 const manifestFile = (id) => path.join(sessionDir(id), 'files.txt');
 
-function manifestSize(id) {
+export function manifestSize(id) {
   try {
     return fs.statSync(manifestFile(id)).size;
   } catch {
@@ -227,10 +243,20 @@ export const pendingFiles = (ticket) =>
   ticket.data.granted ? changedSince(ticket.data.since) : [];
 
 // Notes that the owner is at work, under a new session id too (`/clear` starts one in the same
-// process), and that a turn marked as ended goes on.
-function refresh(mine, owner, mode) {
+// process), and that a turn marked as ended goes on. `turn` names the message the call belongs to.
+function refresh(mine, owner, mode, turn) {
   const data = { ...mine.data };
   let changed = false;
+  // A new message opens a new list of files. A subagent may still run for the one before, and the
+  // main thread makes its calls one by one: its next call ends the command that ran alone.
+  if (turn && !turn.agent && (data.turn?.id !== turn.id || data.wide)) {
+    if (data.turn?.id !== turn.id) {
+      data.turn = { id: turn.id, files: [] };
+      delete data.blocked;
+    }
+    delete data.wide;
+    changed = true;
+  }
   if (owner.sessionId && !data.sessions.includes(owner.sessionId)) {
     data.sessions = [...data.sessions, owner.sessionId];
     if (data.granted)
@@ -265,9 +291,46 @@ function grant(mine) {
   return replace(mine, data);
 }
 
+function answers(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// What the hooks of a ticket wait for right now. A hook waits no longer than one slice, so an
+// older entry is what a stopped hook left behind, even when its pid answers again.
+export const liveWaits = ({ data }) =>
+  Object.entries(data.waits ?? {})
+    .filter(([pid, wait]) => Date.now() - wait.at < MAX_WAIT_MINUTES * 60_000 && answers(+pid))
+    .map(([pid, wait]) => ({ pid, ...wait }));
+
+// True when the owner's turn has ended after `at`. A stop that was sent back ends no turn, so
+// the status file counts where there is one, and the mark of the Stop hook where there is none.
+function endedSince({ data }, at) {
+  const status = readStatus(data.statusFile, data.pid);
+  if (!status?.status) return (data.closed ?? 0) > at;
+  return status.status === 'idle' && Number(status.statusUpdatedAt ?? status.updatedAt) > at;
+}
+
+// True while a session waits to have the directory to itself, or runs the command it waited for.
+function shut(ticket) {
+  const { granted, wide, denied } = ticket.data;
+  if (!granted) return false;
+  if (liveWaits(ticket).some((wait) => wait.wide)) return true;
+  const retry = denied?.wide && Date.now() - denied.at < WIDE_RETRY_MS ? denied.at : 0;
+  const runs = wide && Date.now() - wide.at < WIDE_MS ? wide.at : 0;
+  return Boolean(retry || runs) && !endedSince(ticket, Math.max(retry, runs));
+}
+
+// A ticket starts work among the first `lanes` of the queue, unless one ahead keeps others out.
+const mayStart = (queue, at, lanes) => at >= 0 && at < lanes && !queue.slice(0, at).some(shut);
+
 // Finds this process's ticket, or makes one at the end of the queue, and notes that its owner
 // is at work. Inside the gate, so two sessions never both come out as the first.
-export function enter(owner, { mode = null, create: make = true } = {}) {
+export function enter(owner, { mode = null, create: make = true, lanes = 1, turn = null } = {}) {
   return inGate(() => {
     let mine = readQueue().find((ticket) => isMine(ticket, owner)) ?? null;
     let created = false;
@@ -278,18 +341,24 @@ export function enter(owner, { mode = null, create: make = true } = {}) {
     }
     let grantedNow = false;
     if (mine) {
-      mine = refresh(mine, owner, mode) ?? mine;
-      if (readQueue()[0]?.seq === mine.seq && !mine.data.granted) {
+      mine = refresh(mine, owner, mode, turn) ?? mine;
+      const waiting = readQueue();
+      const at = waiting.findIndex((ticket) => ticket.seq === mine.seq);
+      if (!mine.data.granted && mayStart(waiting, at, lanes)) {
         mine = grant(mine) ?? mine;
         grantedNow = true;
       }
     }
     const queue = readQueue();
-    return { mine, head: queue[0] ?? null, count: queue.length, created, grantedNow };
+    const lane = queue.slice(0, lanes).filter((ticket) => ticket.data.granted);
+    const state = { mine, head: queue[0] ?? null, count: queue.length, created, grantedNow };
+    return { ...state, lane: lane.map((ticket) => ticket.seq), lanes };
   });
 }
 
-export const holds = (state) => Boolean(state.mine && state.head?.seq === state.mine.seq);
+// True when this process's ticket is one of those that work in the directory now.
+export const holds = (state) =>
+  Boolean(state.mine && (state.lane ?? [state.head?.seq]).includes(state.mine.seq));
 
 // Removes a ticket only if it still is what the caller judged: an owner that came back to work
 // in between has touched it.
@@ -346,15 +415,6 @@ export function noteAhead(owner, head) {
   });
 }
 
-function answers(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
 // A process that answers no signal is gone. Whether it is a zombie, or another process under
 // the same pid, costs a `ps` run where there is no /proc: `memo` spaces those looks out.
 export function ownerAlive(ticket, memo = null, everyMs = 0) {
@@ -404,7 +464,8 @@ export function judgeHead(head, settings, memo = {}, ask = pendingWork) {
   if (!files.length) return { go: true, turn };
   if (memo.git && memo.gitSeq === head.seq && now - memo.gitAt < settings.gitEveryMs)
     return { go: false, turn, pending: memo.git };
-  const pending = ask(ROOT, files, { timeoutMs: memo.gitMs ?? GIT_MS });
+  const sessions = head.data.sessions;
+  const pending = ask(ROOT, files, { timeoutMs: memo.gitMs ?? GIT_MS, sessions });
   // Git that did not answer in time gets longer at the next question.
   memo.gitMs =
     pending.state === 'unknown' ? Math.min((memo.gitMs ?? GIT_MS) * 2, GIT_SLOW_MS) : GIT_MS;
@@ -427,32 +488,46 @@ export function runsUnder(pid, ancestor, rows = psRows()) {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Waits until this process's ticket is the first, or until the slice is over. It looks without
-// the gate and enters it only to change something; a round that fails is tried again.
-export async function waitForTurn(owner, settings, { mode = null, sleep = pause, ask } = {}) {
+// Waits until this process's ticket is among the first `settings.lanes` or the slice is over.
+// It enters the gate only to change something, and a round that fails is tried again.
+export async function waitForTurn(
+  owner,
+  settings,
+  { mode = null, turn = null, sleep = pause, ask } = {},
+) {
   const started = Date.now();
-  const memo = {};
-  let noted = null;
+  const lanes = settings.lanes ?? 1;
+  const memos = new Map();
+  const noted = new Map();
   let held = null;
   let rounds = 0;
   for (;;) {
     try {
       const queue = readQueue();
       const mine = queue.find((ticket) => isMine(ticket, owner));
-      if (!mine || mine.seq === queue[0].seq) {
-        const state = enter(owner, { mode });
+      const ahead = mine ? queue.slice(0, queue.indexOf(mine)) : [];
+      if (ahead.length < lanes) {
+        const state = enter(owner, { mode, lanes, turn });
         if (holds(state))
           return { outcome: 'granted', state, rounds, waitedMs: Date.now() - started };
-      } else {
-        const head = queue[0];
-        const verdict = judgeHead(head, settings, memo, ask);
+      }
+      const judged = [];
+      for (const head of ahead.slice(0, lanes)) {
+        if (!memos.has(head.seq)) memos.set(head.seq, {});
+        const verdict = judgeHead(head, settings, memos.get(head.seq), ask);
         // The ticket behind a removed one is looked at right away.
-        if (verdict.go && removeIfSame(head)) continue;
-        held = { head, ...verdict, place: queue.indexOf(mine) + 1, count: queue.length };
-        if (noted !== head.raw) {
-          noteAhead(owner, head);
-          noted = head.raw;
-        }
+        if (verdict.go && removeIfSame(head)) break;
+        judged.push({ head, ...verdict });
+      }
+      if (judged.length < Math.min(ahead.length, lanes)) continue;
+      if (judged.length) {
+        const place = { place: ahead.length + 1, count: queue.length };
+        held = { ...judged[0], ...place, others: judged.slice(1) };
+      }
+      for (const { head } of judged) {
+        if (noted.get(head.seq) === head.raw) continue;
+        noteAhead(owner, head);
+        noted.set(head.seq, head.raw);
       }
     } catch {
       // A queue that cannot be read or written this round is asked again in the next one.

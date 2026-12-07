@@ -4,6 +4,7 @@ import path from 'node:path';
 import { importFrom, ngCli } from '../../lib/project.mjs';
 import { ROOT, toPosix } from '../../lib/root.mjs';
 import { compilerFor } from '../../lib/typescript.mjs';
+import { extraRoots, overlayHost } from '../overlay.mjs';
 import {
   buildErrors,
   changedSources,
@@ -58,20 +59,25 @@ export const angular = {
     },
   }),
 
-  async types({ entries, dir, config, dryRun }) {
+  async types({ entries, dir, config, dryRun, overlay = null, also = [] }) {
     const roots = new Set();
-    const reported = new Set();
-    for (const entry of entries) {
-      if (entry.current === null) continue;
-      const component = entry.rel.endsWith('.html') ? entry.abs.replace(/\.html$/, '.ts') : null;
-      if (/\.ts$/.test(entry.rel) && !entry.rel.endsWith('.d.ts')) roots.add(entry.abs);
-      else if (component && fs.existsSync(component)) {
-        roots.add(component);
-        reported.add(entry.abs);
+    // A template is checked through its component; its errors are reported for both files.
+    const take = (files) => {
+      const reported = new Set();
+      for (const file of files) {
+        const component = file.endsWith('.html') ? file.replace(/\.html$/, '.ts') : null;
+        const plain = /\.ts$/.test(file) && !file.endsWith('.d.ts');
+        if (!plain && !(component && fs.existsSync(component))) continue;
+        roots.add(plain ? file : component);
+        reported.add(file).add(plain ? file : component);
       }
-    }
+      return reported;
+    };
+    const changed = entries.filter((entry) => entry.current !== null).map((entry) => entry.abs);
+    const reported = take(changed);
+    const others = take(extraRoots(also, [...reported], dir, /\.(ts|html)$/));
+    reported.forEach((file) => others.delete(file));
     if (!roots.size) return skipped('no TypeScript or template changes');
-    roots.forEach((file) => reported.add(file));
     const tsconfig =
       (config.typecheck.tsconfig && path.resolve(dir, config.typecheck.tsconfig)) ||
       firstExisting(dir, ['tsconfig.spec.json', 'tsconfig.app.json', 'tsconfig.json']);
@@ -87,13 +93,15 @@ export const angular = {
     let mode = 'Angular, TS + templates';
     let diagnostics;
     try {
-      diagnostics = await angularDiagnostics(dir, [...roots], tsconfig);
+      diagnostics = await angularDiagnostics(dir, [...roots], tsconfig, overlay);
     } catch (error) {
       mode = `TypeScript only, Angular compiler failed: ${String(error.message).split('\n')[0]}`;
-      diagnostics = typescriptDiagnostics(ts, [...roots], tsconfig);
+      diagnostics = typescriptDiagnostics(ts, [...roots], tsconfig, overlay);
     }
     return {
       errors: collectErrors(ts, diagnostics, reported),
+      also: collectErrors(ts, diagnostics, others),
+      extra: others.size,
       mode,
       files: roots.size,
       seconds: ((Date.now() - started) / 1000).toFixed(1),
@@ -191,11 +199,12 @@ export const angular = {
   },
 };
 
-async function angularDiagnostics(dir, roots, tsconfig) {
+async function angularDiagnostics(dir, roots, tsconfig, overlay) {
   const ng = await importFrom(dir, '@angular/compiler-cli');
   const config = ng.readConfiguration(tsconfig, { noEmit: true });
   const options = { ...config.options, noEmit: true };
-  const program = new ng.NgtscProgram(roots, options, ng.createCompilerHost({ options }));
+  const host = overlayHost(ng.createCompilerHost({ options }), overlay);
+  const program = new ng.NgtscProgram(roots, options, host);
   await program.loadNgStructureAsync();
   const diagnostics = [];
   for (const file of roots) {

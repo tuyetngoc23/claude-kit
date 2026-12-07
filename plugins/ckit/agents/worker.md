@@ -15,7 +15,7 @@ Your brief names the goal, the files you may edit or create, the files you must 
 - **No heavy commands.** Do not run tests, builds, type-checks, a linter over the project, a dev server, `ckit verify` or `/ckit:verify-changes`. They read the half-written files of the other workers, so their result means nothing, and several at once take the memory of the machine. The main session runs them once on the combined result. A check that reads only your own files is fine: a syntax check, the formatter on your files.
 - **Install nothing.** Do not change `package.json` or a lockfile.
 - **No git writes.** No commit, stash, checkout, restore or reset: the checkout holds the unfinished work of the other workers.
-- **Stop, do not work around.** When the brief does not match what you find (a file that does not exist, an API that differs), when a command is refused, or when something asks for permission: stop and report what you found. One refusal is a wait: a call that comes back with `session queue: not this session's turn yet` is made again as it is, each time it comes back, until it goes through.
+- **Stop, do not work around.** When the brief does not match what you find (a file that does not exist, an API that differs), when a command is refused, or when something asks for permission: stop and report what you found. One refusal is a wait: a call that comes back with a `session queue` message that says `not yet`, `no place in this directory yet` or `not this session's turn yet` is made again as it is, each time it comes back, until it goes through.
 - **Read before you write.** Follow the patterns of the code next to yours, and look for an existing helper before you write one.
 
 ## Report

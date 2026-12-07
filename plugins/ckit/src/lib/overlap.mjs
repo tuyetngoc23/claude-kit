@@ -64,7 +64,23 @@ function otherEditors(id, rel, now) {
     .map((name) => name.slice(0, 8));
 }
 
-function activeOthers(id, now) {
+// The files among `rels` that other active sessions recorded too, as `id` records them for the
+// first time: who they are, and whether the file held changes before (null: not known).
+export function sharedWith(id, rels, now = Date.now()) {
+  const others = activeOthers(id, now).map((name) => [name, new Set(readManifest(name))]);
+  if (!IN_GIT || !others.length) return [];
+  const absent = readAbsent(id);
+  return rels.flatMap((rel) => {
+    const owners = others.filter(([, files]) => files.has(rel)).map(([name]) => name);
+    if (!owners.length) return [];
+    // A file this session created anew where the last commit has one was deleted by another.
+    const committed = () => git(['rev-parse', '--verify', '--quiet', `HEAD:./${rel}`]) !== null;
+    return [{ rel, owners, dirty: absent.has(rel) ? committed() : dirtyBefore(id, rel) }];
+  });
+}
+
+// The ids of the other sessions that recorded something in this checkout lately.
+export function activeOthers(id, now = Date.now()) {
   const cutoff = now - ACTIVE_HOURS * 3_600_000;
   let names = [];
   try {

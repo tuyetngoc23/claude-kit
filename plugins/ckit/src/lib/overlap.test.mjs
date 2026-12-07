@@ -24,7 +24,7 @@ process.env.CLAUDE_KIT_ROOT = root;
 process.env.CLAUDE_KIT_STATE_DIR = path.join(root, '.ckit-state');
 process.env.CLAUDE_KIT_CONFIG_DIR = path.join(root, '.ckit-config');
 const manifest = await import('./manifest.mjs');
-const { foreignChanges } = await import('./overlap.mjs');
+const { foreignChanges, sharedWith } = await import('./overlap.mjs');
 const hook = fileURLToPath(new URL('../../hooks/session-guard.mjs', import.meta.url));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -95,6 +95,44 @@ describe('foreignChanges', () => {
     assert.match(note, /^session-guard: src\/a\.ts \(changed by session aaaaaaaa\), src\/b\.ts \(/);
     assert.match(note, /when this session first changed them\./);
     assert.equal(note.split('\n').length, 1);
+  });
+});
+
+describe('sharedWith', () => {
+  const THIRD = 'cccccccc-0000-4000-8000-000000000003';
+  const FOURTH = 'dddddddd-0000-4000-8000-000000000004';
+
+  test('names who recorded a file before, and whether it held changes then', () => {
+    write('src/e.ts', 'export const e = 1;\n');
+    write('src/f.ts', 'export const f = 1;\n');
+    git('add', 'src/e.ts', 'src/f.ts');
+    git('commit', '-q', '-m', 'two more');
+    edit(THIRD, 'src/e.ts', 'export const e = 2;\n');
+    manifest.recordChanges(THIRD, ['src/f.ts']);
+    edit(FOURTH, 'src/e.ts', 'export const e = 3;\n');
+    edit(FOURTH, 'src/f.ts', 'export const f = 2;\n');
+    edit(FOURTH, 'src/only.ts', 'export const only = 1;\n');
+    assert.deepEqual(sharedWith(FOURTH, ['src/e.ts', 'src/f.ts', 'src/only.ts']), [
+      { rel: 'src/e.ts', owners: [THIRD], dirty: true },
+      { rel: 'src/f.ts', owners: [THIRD], dirty: false },
+    ]);
+    assert.deepEqual(sharedWith(THIRD, ['src/only.ts']), [
+      { rel: 'src/only.ts', owners: [FOURTH], dirty: null },
+    ]);
+  });
+
+  test('a file made anew where the last commit has one was deleted by somebody else', () => {
+    write('src/h.ts', 'export const h = 1;\n');
+    git('add', 'src/h.ts');
+    git('commit', '-q', '-m', 'one more');
+    manifest.recordChanges(THIRD, ['src/h.ts', 'src/made.ts']);
+    fs.rmSync(path.join(root, 'src/h.ts'));
+    edit(FOURTH, 'src/h.ts', 'export const h = 9;\n');
+    edit(FOURTH, 'src/made.ts', 'export const made = 1;\n');
+    assert.deepEqual(sharedWith(FOURTH, ['src/h.ts', 'src/made.ts']), [
+      { rel: 'src/h.ts', owners: [THIRD], dirty: true },
+      { rel: 'src/made.ts', owners: [THIRD], dirty: false },
+    ]);
   });
 });
 

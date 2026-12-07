@@ -1,6 +1,7 @@
 // The session guard itself: applies the git policy and the install rules to shell commands and
 // records, per session, which files it changed. hooks/session-guard.mjs loads it for each event.
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CACHE_CHANGE, noteAsked } from '../src/lib/cache-call.mjs';
 import { loadConfig } from '../src/lib/config.mjs';
@@ -9,6 +10,7 @@ import { gitPolicy, installPolicy, judgeShell } from '../src/lib/install-gate.mj
 import { canPrompt, INSTALL_WORD } from '../src/lib/install-rules.mjs';
 import { savePending, settlePending, TOOLBOX_BIN } from '../src/lib/installs.mjs';
 import {
+  baselineFile,
   isSessionId,
   pruneSessions,
   readManifest,
@@ -21,7 +23,8 @@ import { MODEL_CHANGE } from '../src/lib/model-presets.mjs';
 import { evaluateCommand } from '../src/lib/policy.mjs';
 import { readPolicyText } from '../src/lib/policy-text.mjs';
 import { QUEUE_CHANGE } from '../src/lib/session-queue-call.mjs';
-import { ensureProjectState, IN_GIT, shellQuote } from '../src/lib/root.mjs';
+import { STAGE_CHANGE } from '../src/lib/stage-call.mjs';
+import { ensureProjectState, IN_GIT, QUEUE_DIR, shellQuote } from '../src/lib/root.mjs';
 import { aliasLookup } from '../src/lib/shell-aliases.mjs';
 import { upgradeState } from '../src/lib/upgrade.mjs';
 
@@ -37,6 +40,8 @@ const INLINE_NOTE =
   'This is an inline command of a skill: it runs while the skill loads, where nobody can be asked. If the command is needed, run it with the Bash tool, which asks the user.';
 const GIT_WORD = /\bgit(\.exe)?\b/i;
 const LOCAL_URL = /\b(localhost|127\.0\.0\.1|0\.0\.0\.0)\b|\[::1\]/;
+// One call may record a whole tree of files; the ledgers of the first ones are opened.
+const MAX_SHARED = 200;
 
 export async function run(input) {
   try {
@@ -74,6 +79,12 @@ export async function run(input) {
       decide(
         consent,
         `session-guard failed (${error.message}) and this command looks like it lets a session pass in the queue; it needs the user's consent.`,
+        event,
+      );
+    else if (shell && STAGE_CHANGE.test(command))
+      decide(
+        consent,
+        `session-guard failed (${error.message}) and this command looks like it stages files for a commit; it needs the user's consent.`,
         event,
       );
     else if (shell && CACHE_CHANGE.test(command))
@@ -114,8 +125,10 @@ async function handle({
   } else if (EDIT_TOOLS.has(tool)) {
     const rel = toRepoPath(toolInput.file_path ?? toolInput.notebook_path, { cwd: cwd || ROOT });
     if (!rel || !tracked) return;
-    if (event === 'PreToolUse') saveBaseline(sessionId, rel);
-    else if (event === 'PostToolUse') await record(sessionId, [rel], event);
+    if (event === 'PreToolUse') {
+      saveBaseline(sessionId, rel);
+      await handOver(sessionId, [rel]);
+    } else if (event === 'PostToolUse') await record(sessionId, [rel], event);
   } else if (SHELL_TOOLS.has(tool)) {
     const command = toolInput.command ?? '';
     const options = {
@@ -137,6 +150,7 @@ async function handle({
       const asked = { ...options, mode, note: toolInput.description };
       const result = await judgeShell(command, asked, who);
       if (tracked) result.writes.forEach((rel) => saveBaseline(sessionId, rel));
+      if (tracked && !result.decision) await handOver(sessionId, result.writes);
       if (result.decision === 'ask') savePending(toolUseId, sessionId, result.notes);
       // `ckit cache clean --plan` removes only where this notes that the user was asked about its
       // list. In auto mode nobody is: Claude Code answers the question by itself.
@@ -152,7 +166,10 @@ async function handle({
     } else {
       // Only a command that ran gets here, so an install the user declined is never recorded.
       settlePending(toolUseId);
-      if (tracked) await record(sessionId, evaluateCommand(command, options).writes, event);
+      if (!tracked) return;
+      const seen = await watched(toolUseId, sessionId);
+      const rels = [...evaluateCommand(command, options).writes, ...(seen?.rels ?? [])];
+      await record(sessionId, [...new Set(rels)], event, seen);
     }
   }
 }
@@ -203,22 +220,63 @@ async function queueKeepsTurn(input) {
   }
 }
 
-// Files recorded for the first time are checked for the pending work of others. The record is
-// written first and the check is loaded on demand, so a failure of the check loses nothing.
-async function record(sessionId, rels, event) {
-  const known = new Set(readManifest(sessionId));
-  recordChanges(sessionId, rels);
-  const fresh = rels.filter((rel) => !known.has(rel));
-  if (!fresh.length) return;
+// What a command changed beyond the files its line names, where the session queue watched it
+// for sessions that work side by side. An extra: when it fails, the line's files are recorded.
+async function watched(toolUseId, sessionId) {
   try {
-    const { foreignChanges } = await import('../src/lib/overlap.mjs');
-    const additionalContext = foreignChanges(sessionId, fresh);
-    if (!additionalContext) return;
-    const hookSpecificOutput = { hookEventName: event, additionalContext };
-    process.stdout.write(JSON.stringify({ hookSpecificOutput }));
+    if (!/^[\w-]{1,128}$/.test(toolUseId ?? '')) return null;
+    if (!fs.existsSync(path.join(QUEUE_DIR, 'watch', `${toolUseId}.json`))) return null;
+    const { afterShell } = await import('./session-queue-side.mjs');
+    return await afterShell(toolUseId, sessionId);
+  } catch {
+    return null;
+  }
+}
+
+// A file that two sessions changed has a ledger of who changed which part: this change starts
+// a part of its own there. An extra: without it `ckit stage` tells the parts apart less finely.
+async function handOver(sessionId, rels) {
+  try {
+    if (!IN_GIT || !rels.length || !fs.existsSync(path.join(QUEUE_DIR, 'ledger'))) return;
+    const { handOverAll } = await import('../src/lib/ledger.mjs');
+    handOverAll(sessionId, rels);
   } catch {
     return;
   }
+}
+
+// The ledger of a file starts when a second session comes to it, with what it held before.
+async function openLedgers(sessionId, added, overlap) {
+  try {
+    const found = added.length ? overlap.sharedWith(sessionId, added.slice(0, MAX_SHARED)) : [];
+    if (!found.length) return;
+    const { open } = await import('../src/lib/ledger.mjs');
+    for (const { rel, owners, dirty } of found)
+      if (dirty !== null) open(rel, sessionId, dirty ? owners : [], baselineFile(sessionId, rel));
+  } catch {
+    return;
+  }
+}
+
+// Files recorded for the first time are checked for the pending work of others, after the
+// record is written. `seen` is what the queue's watch found: its line and the files it names.
+async function record(sessionId, rels, event, seen = null) {
+  const known = new Set(readManifest(sessionId));
+  recordChanges(sessionId, rels);
+  const added = rels.filter((rel) => !known.has(rel));
+  const fresh = added.filter((rel) => !seen?.shared.includes(rel));
+  const lines = [seen?.context];
+  try {
+    const overlap = added.length ? await import('../src/lib/overlap.mjs') : null;
+    if (fresh.length) lines.unshift(overlap.foreignChanges(sessionId, fresh));
+    if (overlap) await openLedgers(sessionId, added, overlap);
+  } catch {
+    lines.length = 1;
+  }
+  const additionalContext = lines.filter(Boolean).join('\n');
+  if (!additionalContext) return;
+  const hookSpecificOutput = { hookEventName: event, additionalContext };
+  process.stdout.write(JSON.stringify({ hookSpecificOutput }));
 }
 
 // An extra check, loaded only for a command that names a local URL: when it fails, the git and

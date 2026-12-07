@@ -20,21 +20,27 @@ const GIT_OPTIONS_WITH_VALUE = new Set([
 ]);
 // These change no working file, and a commit and a push are how a session ends its turn in
 // the queue: holding them back would keep it there.
-const GIT_PASSING = new Set(['add', 'commit', 'push', 'fetch']);
+export const GIT_PASSING = new Set(['add', 'commit', 'push', 'fetch']);
 
-function gitLooks(args) {
+// The subcommand of a git call and the words after it; no subcommand for `git --version`.
+export function gitWords(args) {
   let at = 0;
   for (; at < args.length; at++) {
     if (GIT_OPTIONS_WITH_VALUE.has(args[at])) at++;
     else if (!args[at].startsWith('-')) break;
   }
+  return { sub: args[at], rest: args.slice(at + 1) };
+}
+
+export function gitLooks(args) {
+  const { sub, rest } = gitWords(args);
   // `git --version` names no subcommand and changes nothing.
-  if (at >= args.length) return true;
-  return GIT_PASSING.has(args[at]) || gitVerdict(args[at], args.slice(at + 1)) !== 'deny';
+  if (sub === undefined) return true;
+  return GIT_PASSING.has(sub) || gitVerdict(sub, rest) !== 'deny';
 }
 
 // A session that is unsure of its PATH runs ckit as `node <plugin>/bin/ckit`.
-function ckitWords(program, args) {
+export function ckitWords(program, args) {
   if (program === 'ckit') return args;
   return program === 'node' && path.basename(args[0] ?? '') === 'ckit' ? args.slice(1) : null;
 }
@@ -46,7 +52,7 @@ const also = (program, args) =>
 
 // Output sent to a file outside this checkout changes nothing a session here works on. A target
 // built from a variable could be anywhere, so it counts as inside.
-function outside(root) {
+export function outside(root) {
   return (target) => {
     if (target.dynamic || !path.isAbsolute(target.text)) return false;
     const rel = path.relative(root, path.resolve(target.text));
