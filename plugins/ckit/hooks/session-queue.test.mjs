@@ -44,6 +44,10 @@ const vars = {
   CLAUDE_KIT_QUEUE_WAIT_MS: '700',
 };
 Object.assign(process.env, vars);
+// These tests are about sessions that take turns; session-lanes.test.mjs has the ones side by side.
+fs.mkdirSync(vars.CLAUDE_KIT_CONFIG_DIR, { recursive: true });
+const pinned = JSON.stringify({ sessionQueue: { sideBySide: 1 } });
+fs.writeFileSync(path.join(vars.CLAUDE_KIT_CONFIG_DIR, 'config.json'), pinned);
 const queue = await import('../src/lib/session-queue.mjs');
 const { recordChanges } = await import('../src/lib/manifest.mjs');
 const { readRequest } = await import('../src/lib/git-request.mjs');

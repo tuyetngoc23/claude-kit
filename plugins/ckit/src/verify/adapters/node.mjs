@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { packageJson, ROOT } from '../../lib/root.mjs';
 import { compilerFor } from '../../lib/typescript.mjs';
+import { extraRoots } from '../overlay.mjs';
 import {
   changedSources,
   collectErrors,
@@ -32,8 +33,10 @@ export const node = {
     },
   }),
 
-  types({ entries, dir, config, dryRun }) {
-    const roots = changedSources(entries, dir, /\.(ts|mts|cts)$/).map((entry) => entry.abs);
+  types({ entries, dir, config, dryRun, overlay = null, also = [] }) {
+    const own = changedSources(entries, dir, /\.(ts|mts|cts)$/).map((entry) => entry.abs);
+    const extra = extraRoots(also, own, dir, /\.(ts|mts|cts)$/);
+    const roots = [...own, ...extra];
     if (!roots.length) return skipped('no TypeScript changes');
     const tsconfig =
       (config.typecheck.tsconfig && path.resolve(dir, config.typecheck.tsconfig)) ||
@@ -49,9 +52,11 @@ export const node = {
     if (reason) return skipped(reason);
     const started = Date.now();
     const ts = found.module;
-    const diagnostics = typescriptDiagnostics(ts, roots, tsconfig);
+    const diagnostics = typescriptDiagnostics(ts, roots, tsconfig, overlay);
     return {
-      errors: collectErrors(ts, diagnostics, new Set(roots.map((f) => path.resolve(f)))),
+      errors: collectErrors(ts, diagnostics, new Set(own.map((f) => path.resolve(f)))),
+      also: collectErrors(ts, diagnostics, new Set(extra.map((f) => path.resolve(f)))),
+      extra: extra.length,
       mode: `TypeScript ${found.version} (${path.basename(tsconfig)})`,
       files: roots.length,
       seconds: ((Date.now() - started) / 1000).toFixed(1),

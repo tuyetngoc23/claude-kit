@@ -7,6 +7,7 @@ import {
   judgeHead,
   labelOf,
   listed,
+  liveWaits,
   pendingFiles,
   queueSettings,
   readQueue,
@@ -18,12 +19,15 @@ import {
 const USAGE = `usage: ckit queue [status] [--json] | release [<session>]
 
 Sessions that run on their own (acceptEdits, auto, bypassPermissions, dontAsk, headless runs)
-take turns in a directory. The first one holds it; the others wait until its turn is over and,
-under the "pushed" rule, the files it changed are committed and on a remote.
+share a directory two at a time: both work, and a call waits only for a file the other one
+changed in the turn it is in. A third session waits until one of the two is done and, under
+the "pushed" rule, the files it changed are committed and on a remote. With
+sessionQueue.sideBySide 1 one session holds the directory and every other one waits like that.
 
-  status             who holds the directory, who waits, and why (the default)
+  status             who works in the directory, who waits, and why (the default)
                      --json   the same as JSON
-  release            take the first session out of the queue, so the next one starts
+  release            take the first session out of the queue, so the next one starts; side by
+                     side, the one session at work whose turn is over
   release <session>  take that session out: the first letters of its id, or its number
 
 Reading the queue changes nothing. Inside a Claude Code session, \`release\` asks you first.
@@ -46,18 +50,35 @@ function waiterState(turn) {
   return 'waits';
 }
 
+// Side by side every ticket that was let in works in the directory, not only the first.
+const worksHere = (ticket, index, settings) =>
+  settings.lanes > 1 ? Boolean(ticket.data.granted) : index === 0;
+
+// What a session at work waits for right now: a file of the other one, or to be alone.
+function waitOf(ticket, tickets) {
+  const [wait] = liveWaits(ticket);
+  const other = wait && tickets.find((entry) => entry.seq === wait.for);
+  if (!other) return null;
+  return { session: labelOf(other), files: wait.files ?? [], alone: Boolean(wait.wide) };
+}
+
 function rows(settings) {
   const me = sessionIdFromEnv();
-  return readQueue().map((ticket, index) => {
+  const tickets = readQueue();
+  return tickets.map((ticket, index) => {
     // One look cannot watch a ticket rest: the time since its turn was marked as ended stands in.
     const { seq, mtimeMs, raw } = ticket;
     const memo = { seq, mtimeMs, raw, since: ticket.data.closed ?? Date.now() };
-    const verdict = index === 0 ? judgeHead(ticket, settings, memo) : null;
+    const works = worksHere(ticket, index, settings);
+    const verdict = works ? judgeHead(ticket, settings, memo) : null;
     const turn = verdict?.turn ?? turnOf(ticket);
+    const side = settings.lanes > 1 && works;
     return {
       number: ticket.seq,
       place: index + 1,
-      holds: index === 0,
+      holds: works,
+      turnFiles: side && turn.state === 'open' ? (ticket.data.turn?.files ?? []) : [],
+      waitsFor: side ? waitOf(ticket, tickets) : null,
       label: labelOf(ticket, turn.status),
       thisSession: Boolean(me && ticket.data.sessions.includes(me)),
       pid: ticket.data.pid,
@@ -74,46 +95,78 @@ function rows(settings) {
 
 function rule(settings) {
   if (!settings.enabled) return 'off (sessionQueue.enabled or CLAUDE_KIT_SESSION_QUEUE)';
-  if (settings.release === 'turn') return 'the next session starts when a turn is over';
+  const next = settings.lanes > 1 ? 'two sessions work side by side; a third' : 'the next session';
+  if (settings.release === 'turn') return `${next} starts when a turn is over`;
   return GIT_ROOT
-    ? 'the next session starts when a turn is over and its files are committed and pushed'
-    : 'the next session starts when a turn is over (no git repository here)';
+    ? `${next} starts when a turn is over and its files are committed and pushed`
+    : `${next} starts when a turn is over (no git repository here)`;
+}
+
+// The line of one session side by side: what it does, the files of its open turn, its wait.
+function sideLine(row, who, mode) {
+  if (!row.holds) {
+    const time = `in the queue for ${span(Date.now() - row.since)}`;
+    return `  ${row.place}  ${who} · ${mode} · waits for a free place · ${time}`;
+  }
+  const parts = [`  ${row.place}  ${who}`, mode, 'works here', row.why];
+  if (row.waitsFor?.alone) parts.push(`waits to be alone here, for ${row.waitsFor.session}`);
+  else if (row.waitsFor)
+    parts.push(`waits for ${listed(row.waitsFor.files)} of ${row.waitsFor.session}`);
+  else if (row.turnFiles.length) parts.push(`in its turn: ${listed(row.turnFiles)}`);
+  return [...parts, `for ${span(Date.now() - (row.heldSince ?? row.since))}`].join(' · ');
 }
 
 function status(settings, json) {
   const tickets = rows(settings);
   if (json) {
     const head = { root: ROOT, enabled: settings.enabled, release: settings.release };
-    say(JSON.stringify({ ...head, tickets }, null, 2));
+    say(JSON.stringify({ ...head, sideBySide: settings.lanes, tickets }, null, 2));
     return 0;
   }
   say(`session queue of ${ROOT}: ${rule(settings)}`);
   if (!tickets.length) say('  nobody is in the queue');
   for (const row of tickets) {
     const who = `${row.label}${row.thisSession ? ', this session' : ''}`;
+    const mode = row.mode ?? 'mode unknown';
+    if (settings.lanes > 1) {
+      say(sideLine(row, who, mode));
+      continue;
+    }
     const time = row.holds
       ? `holds the directory for ${span(Date.now() - (row.heldSince ?? row.since))}`
       : `in the queue for ${span(Date.now() - row.since)}`;
-    say(`  ${row.place}  ${who} · ${row.mode ?? 'mode unknown'} · ${row.why} · ${time}`);
+    say(`  ${row.place}  ${who} · ${mode} · ${row.why} · ${time}`);
   }
   return 0;
 }
 
-function find(tickets, word) {
-  if (!word) return tickets.slice(0, 1);
-  return tickets.filter(
-    (ticket) =>
-      String(ticket.seq) === word || ticket.data.sessions.some((id) => id.startsWith(word)),
-  );
+// Without a word: the first ticket, or side by side the one session at work whose turn is over.
+function find(tickets, word, settings) {
+  if (word)
+    return tickets.filter(
+      (ticket) =>
+        String(ticket.seq) === word || ticket.data.sessions.some((id) => id.startsWith(word)),
+    );
+  const atWork = tickets.filter((ticket) => ticket.data.granted);
+  if (settings.lanes === 1 || atWork.length < 2) return tickets.slice(0, 1);
+  return atWork.filter((ticket) => turnOf(ticket).state !== 'open');
 }
 
-function letGo(word) {
+function letGo(word, settings) {
   const tickets = readQueue();
   if (!tickets.length) {
     fail('nobody is in the queue of this directory');
     return 1;
   }
-  const found = find(tickets, word);
+  const found = find(tickets, word, settings);
+  if (!word && found.length !== 1) {
+    const names = tickets.filter((ticket) => ticket.data.granted).map((ticket) => labelOf(ticket));
+    const state = found.length ? 'both are done' : 'neither is done';
+    fail(
+      `two sessions work here (${names.join(', ')}) and ${state}: name the one to take out, \`ckit queue release <session>\``,
+    );
+    return 1;
+  }
   if (found.length !== 1) {
     fail(
       found.length
@@ -161,5 +214,5 @@ export function run(argv) {
   if (call.action !== 'release') return usage(`unknown action "${call.action}"`);
   if (call.json) return usage('--json goes with status');
   if (call.words.length > 1) return usage('release takes one session');
-  return letGo(call.words[0]);
+  return letGo(call.words[0], settings);
 }

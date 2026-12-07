@@ -60,6 +60,7 @@ describe('config', () => {
       release: 'pushed',
       modes: ['acceptEdits', 'auto', 'bypassPermissions', 'dontAsk'],
       waitMinutes: 45,
+      sideBySide: 2,
     });
     assert.deepEqual(value.cache, {
       configDirs: [],

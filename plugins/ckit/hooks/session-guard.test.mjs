@@ -112,6 +112,9 @@ const ALLOW = [
   'ckit queue',
   'ckit queue status --json',
   'ckit queue release --help',
+  'ckit stage --dry-run',
+  'ckit stage src/app --check',
+  'ckit stage --help',
   'ckit cache',
   'ckit cache status --all --json',
   'ckit cache clean',
@@ -439,6 +442,35 @@ describe('git under working-branches', () => {
     return { ...result, calls, call: calls.at(-1) };
   }
   const texts = (words) => words.map((word) => word.text);
+
+  test('ckit stage is handed over as the git add it is, in the root of the session', () => {
+    const { calls, decision } = working('cd src && ckit stage app/a.ts');
+    assert.equal(decision, null);
+    assert.deepEqual(calls, [
+      {
+        sub: 'add',
+        args: [],
+        dirs: [],
+        cwds: [root],
+        lost: null,
+        unsure: null,
+        fed: false,
+        env: [],
+      },
+    ]);
+    const asked = working('node /opt/kit/bin/ckit stage', {
+      answer: { decision: 'ask', reason: 'git add needs their yes.' },
+    });
+    assert.deepEqual([asked.decision, asked.reason], ['ask', 'ckit stage needs their yes.']);
+    assert.equal(working('ckit stage --dry-run && ckit stage --check').calls.length, 0);
+    assert.match(working('ckit stage "$FILES"').reason, /^ckit stage: write the command literally/);
+    assert.equal(evaluate('ckit stage', { git: 'allow' }).decision, null);
+    for (const command of ['ckit stage', "bash -c 'ckit stage src'", 'ckit stage --with-staged'])
+      assert.match(
+        evaluate(command).reason,
+        /^ckit stage writes to the index, and git is read-only/,
+      );
+  });
 
   test('a read never reaches the rules', () => {
     const { calls, decision } = working('git status && git log -1 && git branch -a');
@@ -953,6 +985,25 @@ describe('git under working-branches, through the hook', () => {
     assert.equal(shell('git add a.txt').decision, 'ask');
   });
 
+  test('ckit stage asks as a git add does, and a subagent may not run it', () => {
+    quiet(send({ hook_event_name: 'Stop' }));
+    const unasked = shell('ckit stage');
+    assert.equal(unasked.decision, 'ask');
+    assert.match(unasked.reason, /did not ask for a git operation, so ckit stage needs their yes/);
+    assert.equal(shell('ckit stage --dry-run').decision, null);
+    assert.equal(shell('ckit stage --check').decision, null);
+    quiet(say('commit your part please'));
+    assert.equal(shell('ckit stage').decision, null);
+    assert.equal(shell('ckit stage a.txt && git commit -m "fix: a"').decision, null);
+    const agent = shell('ckit stage', { agent_id: 'agent-1' });
+    assert.equal(agent.decision, 'deny');
+    assert.match(
+      agent.reason,
+      /^ckit stage writes to a repository, and a subagent may not do that/,
+    );
+    quiet(send({ hook_event_name: 'Stop' }));
+  });
+
   test('a message that rules git out, or that a program wrote, is no request', () => {
     quiet(say('fix the typo, but do not commit yet'));
     assert.equal(shell('git add a.txt').decision, 'ask');
@@ -1445,6 +1496,12 @@ describe('install consent', () => {
         'deny',
       );
       assert.equal(bash('ckit queue status', { vars }), null);
+      // A stage asks where git writes are judged by the rules, whatever state the guard is in.
+      const rules = { ...vars, CLAUDE_KIT_GIT_POLICY: 'working-branches' };
+      assert.equal(bash('ckit stage', { vars: rules }).permissionDecision, 'ask');
+      const nobody = bash('ckit stage', { vars: rules, mode: 'dontAsk' });
+      assert.equal(nobody.permissionDecision, 'deny');
+      assert.equal(bash('ckit stage --dry-run', { vars: rules }), null);
     } finally {
       fs.rmSync(broken, { recursive: true, force: true });
     }

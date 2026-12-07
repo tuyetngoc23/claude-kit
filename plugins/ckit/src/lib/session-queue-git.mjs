@@ -1,6 +1,7 @@
 // What git says about the files a session changed: are they committed, and is that commit on a
 // remote. The session queue asks before it lets the next session start.
 import { spawnSync } from 'node:child_process';
+import { stillHolds } from './ledger.mjs';
 
 const MAX_PATHS = 1000;
 const MAX_BYTES = 128 * 1024;
@@ -49,9 +50,22 @@ export function gitLiteral(root, args, timeout) {
 
 const names = (out) => out.split('\0').filter((name) => name.trim());
 
+// A ledger that cannot be read says nothing: the file then waits as it did without one.
+function held(ledger, rel, sessions) {
+  try {
+    return ledger(rel, sessions) !== false;
+  } catch {
+    return true;
+  }
+}
+
 // Which of `files` still wait for git: `uncommitted` in the working tree or the index, else
 // `unpushed` in a commit no remote has. `unknown`: git was too slow. `error`: git failed.
-export function pendingWork(root, files, { timeoutMs = 3000, run = gitLiteral } = {}) {
+export function pendingWork(
+  root,
+  files,
+  { timeoutMs = 3000, run = gitLiteral, sessions = null, ledger = stillHolds } = {},
+) {
   if (!files.length) return { state: 'clear' };
   const deadline = Date.now() + timeoutMs;
   const ask = (args) => {
@@ -67,7 +81,10 @@ export function pendingWork(root, files, { timeoutMs = 3000, run = gitLiteral } 
     if (answer.status !== 0) return failed(answer);
     dirty.push(...names(answer.out).map((record) => record.slice(3)));
   }
-  if (dirty.length) return { state: 'pending', kind: 'uncommitted', files: dirty };
+  // A file two sessions changed waits only while one of `sessions` has a part left in it:
+  // `ledger(rel, sessions)` says so, and null for a file of one session.
+  const mine = sessions ? dirty.filter((rel) => held(ledger, rel, sessions)) : dirty;
+  if (mine.length) return { state: 'pending', kind: 'uncommitted', files: mine };
   const remotes = ask(['remote']);
   if (remotes.status !== 0) return failed(remotes);
   if (!remotes.out.trim()) return { state: 'clear' };

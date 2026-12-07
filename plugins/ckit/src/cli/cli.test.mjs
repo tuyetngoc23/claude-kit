@@ -182,7 +182,7 @@ describe('ckit', () => {
     );
     assert.ok(
       doctor.out.includes(
-        '\nsessionQueue true · release pushed · acceptEdits, auto, bypassPermissions, dontAsk and headless runs take turns · a call waits 45 min at a time · nobody in the queue\n',
+        '\nsessionQueue true · release pushed · acceptEdits, auto, bypassPermissions, dontAsk and headless runs work two at a time · a call waits 45 min at a time · nobody in the queue\n',
       ),
     );
     assert.ok(

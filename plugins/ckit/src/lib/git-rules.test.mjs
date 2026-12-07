@@ -93,6 +93,7 @@ function repo(given = {}) {
 
 // The verdict for a command line. A command inside `$(…)` is read first, so the line is the last.
 function judge(line, { foreign = [], others = [], prefix = '', protect = [], ...given } = {}) {
+  const { mixed = [], othersStage = null } = given;
   const [, sub, ...args] = parseShell(line).at(-1).argv;
   const facts = repo(given);
   const patterns = protectedBranches({ remoteDefaults: facts.remoteDefaults(), entries: protect });
@@ -103,6 +104,8 @@ function judge(line, { foreign = [], others = [], prefix = '', protect = [], ...
       isProtected: (name) => isProtected(name, patterns),
       foreign: () => foreign,
       others: () => others,
+      mixed: () => mixed,
+      othersStage: () => othersStage,
       prefix,
     },
   );
@@ -266,6 +269,48 @@ cases('commit', [
   ['git commit -m x', 'ask', { foreign: ['src/b.ts'], staged: null }, /could not list/],
   ['git commit -m x', 'deny', { headKnown: false }, /did not answer/],
   ['git commit -m x', 'deny', { timedOut: true }, /did not answer/],
+]);
+
+// `src/a.ts` holds uncommitted changes of this session and of another one.
+const OTHER = 'bbbbbbbb-0000-4000-8000-000000000002';
+const MIXED = { mixed: [{ file: 'src/a.ts', others: [OTHER], staged: false }] };
+const MY_PART = { mixed: [{ file: 'src/a.ts', others: [OTHER], staged: true }] };
+const THEIR_STAGE = { othersStage: { by: OTHER, files: ['src/b.ts'] } };
+
+cases('a file with the changes of two sessions', [
+  [
+    'git add src/a.ts',
+    'ask',
+    { ...MIXED, status: dirty('src/a.ts') },
+    /src\/a\.ts as a whole, with the uncommitted changes that session bbbbbbbb made.*`ckit stage` stages only/,
+  ],
+  ['git add src', 'ask', { ...MIXED, status: dirty('src/a.ts', 'src/c.ts') }],
+  ['git add -A', 'ask', { ...MIXED, status: dirty('src/a.ts') }],
+  ['git add src/c.ts', 'run', { ...MIXED, status: dirty('src/a.ts', 'src/c.ts') }],
+  ['git add src/a.ts', 'run', { ...MIXED, status: dirty('src/c.ts') }],
+  ['git add src/a.ts', 'ask', { ...MIXED, status: null }, /could not list.*two sessions/],
+  ['git commit -m x -- src/a.ts', 'ask', { ...MIXED, status: dirty('src/a.ts') }, /ckit stage/],
+  ['git commit -am x', 'ask', { ...MIXED, status: dirty('src/a.ts') }, /git commit --all would/],
+  ['git commit -m x', 'ask', { ...MIXED, staged: ['src/a.ts'] }, /as a whole/],
+  ['git commit -m x', 'run', { ...MIXED, staged: ['src/c.ts'] }],
+  // After `ckit stage` the index holds this session's part alone.
+  ['git commit -m x', 'run', { ...MY_PART, staged: ['src/a.ts'] }],
+  ['git commit -m x -- src/a.ts', 'ask', { ...MY_PART, status: dirty('src/a.ts') }],
+  ['git commit -am x', 'ask', { ...MY_PART, status: dirty('src/a.ts') }],
+  ['git add src/a.ts', 'ask', { ...MY_PART, status: dirty('src/a.ts') }],
+  ['git commit --no-edit', 'run', { ...MIXED, staged: ['src/a.ts'], operation: { merge: true } }],
+]);
+
+cases('what another session staged for itself', [
+  [
+    'git commit -m x',
+    'ask',
+    { ...THEIR_STAGE, staged: ['src/a.ts', 'src/b.ts'] },
+    /what session bbbbbbbb staged with `ckit stage`.*src\/b\.ts\. Let that session commit first/,
+  ],
+  ['git commit -m x', 'run', { ...THEIR_STAGE, staged: ['src/a.ts'] }],
+  ['git commit -m x -- src/a.ts', 'run', { ...THEIR_STAGE, status: dirty('src/a.ts') }],
+  ['git commit -m x', 'ask', { ...THEIR_STAGE, staged: null }, /could not list/],
 ]);
 
 cases('push without a refspec', [
