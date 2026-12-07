@@ -668,11 +668,12 @@ describe('side by side', () => {
     const a = await session(ID('a'));
     const before = enter(a).mine;
     await pause(20);
-    const kept = queue.inGate(() =>
-      queue.rewrite(before, { ...before.data, x: 1 }, { keepTime: true }),
-    );
-    // The time is put back to the millisecond.
-    assert.deepEqual([kept.data.x, kept.mtimeMs], [1, Math.trunc(before.mtimeMs)]);
+    // However many notes: a time set under Node 20 or 22 reads a microsecond early.
+    let kept = before;
+    for (let x = 1; x <= 8; x++)
+      kept = queue.inGate(() => queue.rewrite(kept, { ...kept.data, x }, { keepTime: true }));
+    assert.equal(kept.data.x, 8);
+    assert.ok(Math.abs(kept.mtimeMs - before.mtimeMs) < 1, `${kept.mtimeMs}, ${before.mtimeMs}`);
     await pause(20);
     assert.ok(queue.inGate(() => queue.rewrite(kept, kept.data)).mtimeMs > before.mtimeMs);
   });

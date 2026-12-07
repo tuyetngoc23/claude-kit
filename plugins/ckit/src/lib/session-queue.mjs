@@ -137,8 +137,13 @@ function replace(ticket, data) {
 // owner's last work as it was: a note made for a ticket is no work of its owner.
 export function rewrite(ticket, data, { keepTime = false } = {}) {
   const next = replace(ticket, data);
-  if (!keepTime) return next;
-  const then = new Date(ticket.mtimeMs);
+  return keepTime ? restoreTime(ticket) : next;
+}
+
+// Node 20 and 22 set a file time that reads a microsecond early. Rounded, the millisecond
+// holds; cut off, a few notes moved the time of a ticket back by a millisecond or more.
+function restoreTime(ticket) {
+  const then = new Date(Math.round(ticket.mtimeMs));
   fs.utimesSync(ticket.file, then, then);
   return readTicket(ticket.file, ticket.seq);
 }
@@ -395,10 +400,7 @@ export function mark(owner, fields, { keepTime = false } = {}) {
     const mine = readQueue().find((ticket) => isMine(ticket, owner));
     if (!mine) return null;
     const next = replace(mine, { ...mine.data, ...fields });
-    if (!keepTime) return next;
-    const then = new Date(mine.mtimeMs);
-    fs.utimesSync(mine.file, then, then);
-    return readTicket(mine.file, mine.seq);
+    return keepTime ? restoreTime(mine) : next;
   });
 }
 

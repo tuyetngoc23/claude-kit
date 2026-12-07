@@ -275,7 +275,7 @@ describe('claims and notes', () => {
     const before = ticketOf(b);
     const after = lanes.claim({ seq: before.seq }, ['src/a.ts', 'src/n.ts']);
     assert.deepEqual(after.data.turn.files, ['src/a.ts', 'src/n.ts']);
-    assert.equal(after.mtimeMs, Math.trunc(before.mtimeMs));
+    assert.ok(Math.abs(after.mtimeMs - before.mtimeMs) < 1, `${after.mtimeMs}`);
     assert.deepEqual(lanes.claim({ owner: a }, ['src/a.ts']).data.turn.files, ['src/a.ts']);
     assert.equal(lanes.claim({ owner: a }, []), null);
     assert.equal(lanes.claim({ seq: 99 }, ['x']), null);
