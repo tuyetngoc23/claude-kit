@@ -4,7 +4,7 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-04
+## [0.3.0] - 2026-12-07
 
 ### Added
 
