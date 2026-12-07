@@ -40,6 +40,20 @@ export function saveBaseline(id, rel) {
   }
 }
 
+// The same for a change that was only seen afterwards: `source` is a file with the content from
+// before it, or null when the file did not exist then.
+export function saveBaselineFrom(id, rel, source) {
+  const snapshot = baselineFile(id, rel);
+  if (fs.existsSync(snapshot) || readAbsent(id).has(rel)) return;
+  if (source === null) return appendLines(path.join(sessionDir(id), 'base-absent.txt'), [rel]);
+  fs.mkdirSync(path.dirname(snapshot), { recursive: true });
+  try {
+    fs.copyFileSync(source, snapshot, fs.constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+}
+
 export function pruneSessions(maxAgeDays = SESSION_TTL_DAYS) {
   const cutoff = Date.now() - maxAgeDays * 86_400_000;
   let entries = [];

@@ -419,6 +419,74 @@ describe('files of other sessions', () => {
   });
 });
 
+describe('files that two sessions changed', () => {
+  const OTHER = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const mixed =
+    (staged, rel = 'src/a.ts') =>
+    () => ({
+      mixed: [{ rel, others: [OTHER], staged }],
+      staged: null,
+    });
+
+  test('the whole file asks; a commit of the index passes once it holds this session alone', () => {
+    write(app, 'src/a.ts', 'export const a = 8;\n');
+    try {
+      const options = { sessionId: 'session-one', shares: mixed(false) };
+      const whole = judge('git add src/a.ts', {}, options);
+      assert.equal(whole.decision, 'ask');
+      assert.match(
+        whole.reason,
+        /^git add would take in src\/a\.ts as a whole, with the uncommitted changes that session bbbbbbbb made there beside this session's own\. `ckit stage` stages only this session's part; then commit with `git commit -m "…"` and no file names\.$/,
+      );
+      assert.equal(judge('git add web/b.ts', {}, options).decision, 'allow');
+      git(app, 'add', 'src/a.ts');
+      assert.equal(judge('git commit -m x', {}, options).decision, 'ask');
+      const mine = { ...options, shares: mixed(true) };
+      assert.equal(judge('git commit -m x', {}, mine).decision, 'allow');
+      assert.equal(judge('git commit -m x -- src/a.ts', {}, mine).decision, 'ask');
+      // Without a session there is nobody whose part it could be.
+      assert.equal(judge('git add src/a.ts', {}, { shares: mixed(false) }).decision, 'allow');
+    } finally {
+      git(app, 'reset', '-q', '--hard');
+    }
+  });
+
+  test('the files are moved onto the repository as those of other sessions are', () => {
+    write(app, 'web/b.ts', 'export const b = 8;\n');
+    try {
+      const below = { sessionId: 'session-one', root: path.join(app, 'web') };
+      const inside = judge('git add .', {}, { ...below, shares: mixed(false, 'b.ts') });
+      assert.match(inside.reason, /would take in web\/b\.ts as a whole/);
+      const above = { sessionId: 'session-one', root: base };
+      const outside = judge('git add .', {}, { ...above, shares: mixed(false, 'app/web/b.ts') });
+      assert.match(outside.reason, /would take in web\/b\.ts as a whole/);
+      const elsewhere = { ...above, shares: mixed(false, 'trunk/web/b.ts') };
+      assert.equal(judge('git add .', {}, elsewhere).decision, 'allow');
+    } finally {
+      git(app, 'checkout', '-q', '--', '.');
+    }
+  });
+
+  test('what another session staged for itself is not committed along', () => {
+    const shares = () => ({ mixed: [], staged: { by: OTHER, files: ['web/b.ts'] } });
+    write(app, 'web/b.ts', 'export const b = 9;\n');
+    write(app, 'src/a.ts', 'export const a = 9;\n');
+    git(app, 'add', 'web/b.ts', 'src/a.ts');
+    try {
+      const verdict = judge('git commit -m x', {}, { sessionId: 'session-one', shares });
+      assert.equal(verdict.decision, 'ask');
+      assert.match(
+        verdict.reason,
+        /^git commit would take in what session bbbbbbbb staged with `ckit stage` and has not committed yet: web\/b\.ts\. Let that session commit first, then run `ckit stage` again\.$/,
+      );
+      const named = judge('git commit -m x -- src/a.ts', {}, { sessionId: 'session-one', shares });
+      assert.equal(named.decision, 'allow');
+    } finally {
+      git(app, 'reset', '-q', '--hard');
+    }
+  });
+});
+
 describe('the protected names in force', () => {
   test('a clone protects the built-in names and what its config adds', () => {
     const found = protectedInForce(app, {

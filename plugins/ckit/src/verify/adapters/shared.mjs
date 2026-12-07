@@ -6,6 +6,7 @@ import path from 'node:path';
 import { compile } from '../../lib/glob.mjs';
 import { firstLine, stripAnsi } from '../../lib/project.mjs';
 import { ROOT, toPosix } from '../../lib/root.mjs';
+import { overlayHost } from '../overlay.mjs';
 
 export const TOOL_TIMEOUT_MS = 15 * 60_000;
 const SOURCE_EXT = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|html|scss|css|vue|svelte)$/;
@@ -83,7 +84,8 @@ export function inside(dir, file) {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-export function typescriptDiagnostics(ts, roots, tsconfig) {
+// `overlay` maps absolute paths to the content the check is to see there (overlay.mjs).
+export function typescriptDiagnostics(ts, roots, tsconfig, overlay = null) {
   const host = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} };
   const parsed = tsconfig
     ? ts.getParsedCommandLineOfConfigFile(tsconfig, { noEmit: true }, host)
@@ -92,7 +94,7 @@ export function typescriptDiagnostics(ts, roots, tsconfig) {
   const program = ts.createProgram(
     roots,
     options,
-    undefined,
+    overlay?.size ? overlayHost(ts.createCompilerHost(options), overlay) : undefined,
     undefined,
     undefined,
     parsed?.projectReferences,

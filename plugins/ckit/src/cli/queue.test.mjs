@@ -26,6 +26,10 @@ const vars = {
   CLAUDE_CODE_SESSION_ID: '',
 };
 Object.assign(process.env, vars);
+// These tests are about sessions that take turns; the ones side by side have a file of their own.
+fs.mkdirSync(vars.CLAUDE_KIT_CONFIG_DIR, { recursive: true });
+const pinned = JSON.stringify({ sessionQueue: { sideBySide: 1 } });
+fs.writeFileSync(path.join(vars.CLAUDE_KIT_CONFIG_DIR, 'config.json'), pinned);
 const queue = await import('../lib/session-queue.mjs');
 const { recordChanges } = await import('../lib/manifest.mjs');
 const { startTicks } = await import('../lib/scope.mjs');
@@ -80,7 +84,8 @@ describe('ckit queue status', () => {
       /^session queue of .*repo: the next session starts when a turn is over and its files are committed and pushed\n {2}nobody is in the queue\n$/,
     );
     const json = JSON.parse(ckit(['status', '--json']).out);
-    assert.deepEqual(json, { root, enabled: true, release: 'pushed', tickets: [] });
+    const head = { root, enabled: true, release: 'pushed', sideBySide: 1 };
+    assert.deepEqual(json, { ...head, tickets: [] });
     assert.equal(fs.existsSync(queue.TICKETS_DIR), false);
   });
 

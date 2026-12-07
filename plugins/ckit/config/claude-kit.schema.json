@@ -284,6 +284,11 @@
           "maximum": 715,
           "default": 45,
           "description": "How long one tool call waits before it comes back with the request to make the same call again. The session keeps its place. Below 60 the round trip keeps the session's prompt cache alive."
+        },
+        "sideBySide": {
+          "enum": [1, 2],
+          "default": 2,
+          "description": "How many sessions work in one directory at the same time. 2: two sessions work side by side; a call waits only for a file the other session changed in its open turn, a command that changes the branch or the whole tree waits until the session is alone, and a third session waits until one of the two is done and its work is committed and pushed. 1: one session holds the directory and the others wait until its work is committed and pushed."
         }
       }
     },

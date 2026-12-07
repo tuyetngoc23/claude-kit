@@ -17,6 +17,8 @@ import {
   heads,
   last,
   locked,
+  othersStage,
+  partly,
   paths,
   run,
   shared,
@@ -37,8 +39,8 @@ const FREE_VALUES = new Set(
 const NEW_BRANCH =
   'Create a working branch in a command of its own (git switch -c <name>) and work there.';
 
-// ctx: `facts` (git-facts.mjs), `isProtected(name)`, `foreign()` (files of other active sessions),
-// `others()` (those sessions with their files), `prefix` (the command's directory below the top).
+// ctx: `facts` (git-facts.mjs), `isProtected(name)`, `prefix` (the command's directory below the
+// top) and the session view of git-gate.mjs: `foreign()`, `others()`, `mixed()`, `othersStage()`.
 export function judgeGitWrite({ sub, args }, ctx) {
   if (args.length === 1 && !args[0].dynamic && HELP.has(args[0].text)) return READ;
   if (!knowsCommand(sub))
@@ -77,7 +79,7 @@ function add(p, ctx) {
   const tracked = has(p, 'update');
   if (words.length || tracked || has(p, 'all')) {
     const dirty = () => paths(ctx.facts.status([], tracked ? 'no' : 'all'));
-    found.push(shared(ctx, 'git add', dirty, words));
+    found.push(shared(ctx, 'git add', dirty, words), partly(ctx, 'git add', dirty, words));
   }
   return strictest([...found, run()]);
 }
@@ -112,10 +114,14 @@ function commit(p, ctx) {
   if (!busy.rebase && !busy.merge && !busy.pick && !busy.revert) {
     const dirty = () => paths(facts.status([], 'no'));
     const staged = () => facts.changedNames(['--cached']);
-    if (has(p, 'all')) found.push(shared(ctx, 'git commit --all', dirty));
-    else if (words.length) found.push(shared(ctx, 'git commit', dirty, words));
-    if (!has(p, 'all') && (!words.length || has(p, 'include')))
-      found.push(shared(ctx, 'git commit', staged));
+    const all = has(p, 'all') ? 'git commit --all' : null;
+    if (all) found.push(shared(ctx, all, dirty), partly(ctx, all, dirty));
+    else if (words.length)
+      found.push(shared(ctx, 'git commit', dirty, words), partly(ctx, 'git commit', dirty, words));
+    if (!all && (!words.length || has(p, 'include'))) {
+      found.push(shared(ctx, 'git commit', staged), othersStage(ctx, staged));
+      found.push(partly(ctx, 'git commit', staged, [], { index: true }));
+    }
   }
   return strictest([...found, run()]);
 }

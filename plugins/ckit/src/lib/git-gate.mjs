@@ -6,6 +6,7 @@ import { describeProtected, isProtected, protectedBranches } from './git-branche
 import { gitFacts } from './git-facts.mjs';
 import { knowsCommand } from './git-options.mjs';
 import { judgeGitWrite } from './git-rules.mjs';
+import { sharesOf } from './ledger.mjs';
 import { otherSessions } from './overlap.mjs';
 import { canonical, GIT_ROOT, ROOT, toPosix } from './root.mjs';
 
@@ -48,11 +49,13 @@ export function gitRulesFor({
   facts = gitFacts,
   config = configOf,
   peers = otherSessions,
+  shares = sharesOf,
   clock = Date.now,
 } = {}) {
   let taint = null;
   let deadline = null;
   let sessions = null;
+  let split = null;
   const read = new Map();
   const deps = {
     root,
@@ -64,6 +67,7 @@ export function gitRulesFor({
       return read.get(dir);
     },
     peers: () => (sessions ??= sessionId ? peers(sessionId) : []),
+    shares: () => (split ??= sessionId ? shares(sessionId) : { mixed: [], staged: null }),
   };
   return (call) => {
     const refusal = refusedUnread(call, agent, taint);
@@ -187,6 +191,8 @@ function inDirectory(dir, call, deps) {
       isProtected: (name) => isProtected(name, patterns),
       foreign: view.foreign,
       others: view.others,
+      mixed: view.mixed,
+      othersStage: view.othersStage,
       prefix: (where.top && below(where.top, canonical(dir))) || '',
     },
   );
@@ -195,9 +201,10 @@ function inDirectory(dir, call, deps) {
 
 // What the other sessions recorded, as paths from the repository's top level. A session records
 // from its own root, which may be that top level, a package below it or a folder above it.
-function sessionView(top, { root, peers }) {
+function sessionView(top, { root, peers, shares }) {
   const rebase = top ? rebaser(top, root) : null;
-  if (!rebase) return { foreign: () => [], others: () => [] };
+  const none = () => [];
+  if (!rebase) return { foreign: none, others: none, mixed: none, othersStage: () => null };
   const moved = (files) => files.map(rebase).filter(Boolean);
   return {
     foreign: () => [...new Set(peers().flatMap((peer) => moved(peer.foreign)))],
@@ -205,6 +212,16 @@ function sessionView(top, { root, peers }) {
       peers()
         .map((peer) => ({ name: peer.name, files: moved(peer.files) }))
         .filter((peer) => peer.files.length),
+    // Files that hold uncommitted changes of two sessions; `staged`: the index holds this
+    // session's part of it alone.
+    mixed: () =>
+      shares()
+        .mixed.map((entry) => ({ ...entry, file: rebase(entry.rel) }))
+        .filter((entry) => entry.file),
+    othersStage: () => {
+      const { staged } = shares();
+      return staged && { by: staged.by, files: moved(staged.files) };
+    },
   };
 }
 

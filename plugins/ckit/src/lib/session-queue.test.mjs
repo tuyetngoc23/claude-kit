@@ -619,3 +619,147 @@ describe('describing the queue', () => {
     assert.equal(queue.listed(['a', 'b', 'c'], 2), 'a, b and 1 more');
   });
 });
+
+describe('side by side', () => {
+  const turn = (id, agent = false) => ({ id, agent });
+  const enter = (owner, extra = {}) => queue.enter(owner, { mode: 'auto', lanes: 2, ...extra });
+  const ticketOf = (owner) => queue.readQueue().find((ticket) => queue.isMine(ticket, owner));
+  const note = (owner, data) =>
+    queue.inGate(() => queue.rewrite(ticketOf(owner), { ...ticketOf(owner).data, ...data }));
+
+  test('`sideBySide` 2 gives two places, anything else one', () => {
+    assert.equal(queue.queueSettings({}, {}).lanes, 1);
+    assert.equal(queue.queueSettings({ sideBySide: 2 }, {}).lanes, 2);
+    assert.equal(queue.queueSettings({ sideBySide: 3 }, {}).lanes, 1);
+  });
+
+  test('the first two sessions work at once, the third is behind them', async () => {
+    const [a, b, c] = [await session(ID('a')), await session(ID('b')), await session(ID('c'))];
+    const first = enter(a);
+    const second = enter(b);
+    const third = enter(c);
+    assert.deepEqual([first, second, third].map(queue.holds), [true, true, false]);
+    assert.deepEqual(third.lane, [first.mine.seq, second.mine.seq]);
+    assert.equal(second.grantedNow, true);
+    assert.equal(third.mine.data.granted, undefined);
+    // With one place the same queue has one holder: the second ticket waits again.
+    assert.equal(queue.holds(queue.enter(b, { mode: 'auto' })), false);
+    queue.leave(a);
+    assert.equal(queue.holds(enter(c)), true);
+  });
+
+  test('a new message starts a new list of files, a subagent adds to the one it finds', async () => {
+    const a = await session(ID('a'));
+    enter(a, { turn: turn('p1') });
+    note(a, { turn: { id: 'p1', files: ['src/a.ts'] }, blocked: { at: 1 }, wide: { at: 1 } });
+    assert.deepEqual(enter(a, { turn: turn('p0', true) }).mine.data.turn.files, ['src/a.ts']);
+    assert.ok(ticketOf(a).data.wide);
+    // The next call of the main thread ends the command that ran alone.
+    const same = enter(a, { turn: turn('p1') }).mine.data;
+    assert.deepEqual(
+      [same.turn.files, same.wide, same.blocked],
+      [['src/a.ts'], undefined, { at: 1 }],
+    );
+    const next = enter(a, { turn: turn('p2') }).mine.data;
+    assert.deepEqual([next.turn, next.blocked], [{ id: 'p2', files: [] }, undefined]);
+  });
+
+  test("a note on a ticket can leave the time of its owner's last work alone", async () => {
+    const a = await session(ID('a'));
+    const before = enter(a).mine;
+    await pause(20);
+    // However many notes: a time set under Node 20 or 22 reads a microsecond early.
+    let kept = before;
+    for (let x = 1; x <= 8; x++)
+      kept = queue.inGate(() => queue.rewrite(kept, { ...kept.data, x }, { keepTime: true }));
+    assert.equal(kept.data.x, 8);
+    assert.ok(Math.abs(kept.mtimeMs - before.mtimeMs) < 1, `${kept.mtimeMs}, ${before.mtimeMs}`);
+    await pause(20);
+    assert.ok(queue.inGate(() => queue.rewrite(kept, kept.data)).mtimeMs > before.mtimeMs);
+  });
+
+  test('the wait of a hook counts while its process lives', async () => {
+    const a = await session(ID('a'));
+    const helper = await session(ID('h'));
+    enter(a);
+    const waits = {
+      [process.pid]: { for: 2, files: ['src/a.ts'], wide: false, at: Date.now() },
+      [helper.pid]: { for: 2, files: [], wide: true, at: Date.now() },
+      [a.pid]: { for: 2, files: [], wide: true, at: Date.now() - 13 * 3_600_000 },
+    };
+    note(a, { waits });
+    assert.deepEqual(
+      queue
+        .liveWaits(ticketOf(a))
+        .map((wait) => [Number(wait.pid), wait.wide])
+        .sort(),
+      [
+        [process.pid, false],
+        [helper.pid, true],
+      ].sort(),
+    );
+    await ended(helper);
+    assert.deepEqual(
+      queue.liveWaits(ticketOf(a)).map((wait) => Number(wait.pid)),
+      [process.pid],
+    );
+  });
+
+  test('nobody starts beside a session that waits to be alone or runs alone', async () => {
+    const [a, b] = [await session(ID('a')), await session(ID('b'))];
+    enter(a);
+    const wait = { for: 9, files: [], wide: true, at: Date.now() };
+    note(a, { waits: { [process.pid]: wait } });
+    assert.equal(queue.holds(enter(b)), false);
+    // A wait for a file keeps nobody out.
+    note(a, { waits: { [process.pid]: { ...wait, wide: false } } });
+    assert.equal(queue.holds(enter(b)), true);
+    queue.leave(b);
+    // Sent back while it waited: the place beside it stays empty until the call comes again.
+    note(a, { waits: {}, denied: { at: Date.now(), prompt: 'p1', wide: true } });
+    assert.equal(queue.holds(enter(b)), false);
+    note(a, { denied: { at: Date.now() - 6 * 60_000, prompt: 'p1', wide: true } });
+    assert.equal(queue.holds(enter(b)), true);
+    queue.leave(b);
+    note(a, { denied: undefined, wide: { at: Date.now() } });
+    assert.equal(queue.holds(enter(b)), false);
+    // Its turn is over: whatever ran alone has ended.
+    setStatus(a, 'idle', Date.now() + 1000);
+    assert.equal(queue.holds(enter(b)), true);
+  });
+
+  test('without a status file the mark of the Stop hook ends the command that ran alone', async () => {
+    const [a, b] = [await session(ID('a'), { status: null }), await session(ID('b'))];
+    enter(a);
+    note(a, { wide: { at: Date.now() - 1000 } });
+    assert.equal(queue.holds(enter(b)), false);
+    queue.mark(a, { closed: Date.now() }, { keepTime: true });
+    assert.equal(queue.holds(enter(b)), true);
+  });
+
+  test('a third session starts when either of the two is done', async () => {
+    const [a, b, c] = [await session(ID('a')), await session(ID('b')), await session(ID('c'))];
+    enter(a);
+    enter(b);
+    enter(c);
+    const two = settings({ sideBySide: 2, release: 'turn' });
+    const held = await queue.waitForTurn(c, two, { mode: 'auto' });
+    assert.equal(held.outcome, 'slice');
+    assert.deepEqual(
+      [held.held.head.data.pid, held.held.others.map((other) => other.head.data.pid)],
+      [a.pid, [b.pid]],
+    );
+    assert.deepEqual([held.held.place, held.held.count], [3, 3]);
+    setTimeout(() => setStatus(b, 'idle'), 40);
+    const granted = await queue.waitForTurn(c, two, { mode: 'auto' });
+    assert.equal(granted.outcome, 'granted');
+    assert.deepEqual(
+      queue.readQueue().map((ticket) => [ticket.data.pid, Boolean(ticket.data.granted)]),
+      [
+        [a.pid, true],
+        [c.pid, true],
+      ],
+    );
+    assert.deepEqual(ticketOf(c).data.ahead.length, 2);
+  });
+});
