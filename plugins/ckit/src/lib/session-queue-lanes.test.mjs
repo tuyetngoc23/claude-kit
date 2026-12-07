@@ -220,7 +220,10 @@ describe('waitToPass', () => {
 
   test('comes back when the slice is over, and its wait is taken off the ticket', async () => {
     const { a, b } = await pair();
-    const back = await lanes.waitToPass(b, settings(), want(['src/a.ts']));
+    // The slice is over after one look at the other session, however long `ps` takes for it.
+    const once = settings('60000');
+    const sleep = async () => void (once.sliceMs = 0);
+    const back = await lanes.waitToPass(b, once, want(['src/a.ts']), { sleep });
     assert.equal(back.outcome, 'slice');
     assert.deepEqual([back.held.ticket.seq, back.held.files], [ticketOf(a).seq, ['src/a.ts']]);
     assert.deepEqual(ticketOf(b).data.waits, {});

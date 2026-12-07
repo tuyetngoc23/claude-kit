@@ -60,14 +60,23 @@ const A = 'aaaaaaaa-0000-0000-0000-000000000000';
 const B = 'bbbbbbbb-0000-0000-0000-000000000000';
 const C = 'cccccccc-0000-0000-0000-000000000000';
 const children = [];
-// The stand-ins of one test end before the next one starts: a test run may have few processes.
-const endChildren = () => children.splice(0).forEach((child) => child.kill());
-after(() => {
-  endChildren();
+// A hook that a test left waiting keeps writing into the queue, and a `rmSync` of the queue
+// beside it fails with ENOTEMPTY: every hook is known here until it has ended.
+const hooks = new Map();
+// The stand-ins and hooks of one test are over before the next one starts: a test run may have
+// few processes, and the next test empties the folders they write to.
+const endChildren = async () => {
+  children.splice(0).forEach((child) => child.kill());
+  const left = [...hooks];
+  for (const [child] of left) child.kill('SIGKILL');
+  await Promise.all(left.map(([, done]) => done.catch(() => null)));
+};
+after(async () => {
+  await endChildren();
   fs.rmSync(base, { recursive: true, force: true });
 });
-beforeEach(() => {
-  endChildren();
+beforeEach(async () => {
+  await endChildren();
   fs.rmSync(QUEUE_DIR, { recursive: true, force: true });
   for (const id of [A, B, C]) fs.rmSync(sessionDir(id), { recursive: true, force: true });
   git('checkout', '-q', 'work');
@@ -119,9 +128,11 @@ const start = (session, input, { env, script = hook } = {}) => {
     child.on('error', reject);
     child.on('close', (code) => {
       over = true;
+      hooks.delete(child);
       resolve({ code, out: parse(out), err });
     });
   });
+  hooks.set(child, done);
   child.stdin.end(JSON.stringify(input));
   return { done, running: () => !over };
 };
@@ -219,7 +230,10 @@ describe('side by side: two sessions in one directory', () => {
 
   test('a wait that outlasts the slice comes back as "not yet", and other files still pass', async () => {
     const { a, b } = await pair();
-    const back = await call(b, edit(b, 'src/a.ts'));
+    // This slice outlasts one look at the other session also where `ps` answers late: only a
+    // hook that stays notes its wait, and the last call of this test tells of that wait.
+    const slice = { env: { CLAUDE_KIT_QUEUE_WAIT_MS: '2500' } };
+    const back = await call(b, edit(b, 'src/a.ts'), slice);
     assert.ok(denied(back));
     assert.match(
       reason(back),
@@ -633,6 +647,7 @@ describe('side by side: what the user is told at the end of a turn', () => {
   test('the line of a session whose file the other one changed too', async () => {
     const { a, b } = await pair();
     const c = await claude(C);
+    // This hook waits for a place until the test is over.
     start(c, edit(c, 'src/c.ts'), SLOW);
     assert.ok(await until(() => Boolean(ticketOf(c))));
     // Both sessions change src/a.ts, as the session guard would have recorded it.

@@ -485,7 +485,6 @@ describe('waitForTurn', () => {
   const fast = settings();
   // A wait that is to end in a grant gets time for it; one that is to see a change, a little more.
   const patient = settings({}, { CLAUDE_KIT_QUEUE_WAIT_MS: '20000' });
-  const roomy = settings({}, { CLAUDE_KIT_QUEUE_WAIT_MS: '800' });
 
   test('gets the directory when the turn of the session ahead ends', async () => {
     const [a, b] = [await session(ID('a')), await session(ID('b'))];
@@ -545,11 +544,16 @@ describe('waitForTurn', () => {
     const [a, b, c] = [await session(ID('a')), await session(ID('b')), await session(ID('c'))];
     queue.enter(a, { mode: 'auto' });
     queue.enter(b, { mode: 'auto' });
-    const wait = queue.waitForTurn(b, roomy, { mode: 'auto' });
-    await pause(40);
-    queue.release(2);
-    queue.enter(c, { mode: 'auto' });
-    const result = await wait;
+    // The ticket goes after the first look at the queue and the slice ends after the second,
+    // however long `ps` takes for a look.
+    const timed = { ...patient };
+    let looks = 0;
+    const sleep = async () => {
+      if (++looks > 1) return void (timed.sliceMs = 0);
+      queue.release(2);
+      queue.enter(c, { mode: 'auto' });
+    };
+    const result = await queue.waitForTurn(b, timed, { mode: 'auto', sleep });
     assert.equal(result.outcome, 'slice');
     assert.deepEqual(
       queue.readQueue().map((ticket) => ticket.data.pid),
@@ -751,7 +755,12 @@ describe('side by side', () => {
     );
     assert.deepEqual([held.held.place, held.held.count], [3, 3]);
     setTimeout(() => setStatus(b, 'idle'), 40);
-    const granted = await queue.waitForTurn(c, two, { mode: 'auto' });
+    // A wait long enough for the looks at the processes where `ps` answers late.
+    const patient = settings(
+      { sideBySide: 2, release: 'turn' },
+      { CLAUDE_KIT_QUEUE_WAIT_MS: '10000' },
+    );
+    const granted = await queue.waitForTurn(c, patient, { mode: 'auto' });
     assert.equal(granted.outcome, 'granted');
     assert.deepEqual(
       queue.readQueue().map((ticket) => [ticket.data.pid, Boolean(ticket.data.granted)]),
