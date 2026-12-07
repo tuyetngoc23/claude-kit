@@ -4,6 +4,8 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
 ### Added
 
 - Config keys `speedPolicy.exploreModel`, `speedPolicy.buildModel` and `speedPolicy.clearContextTokens`, all unset by default. With `exploreModel` the session is told to start every Explore agent with that model. With `buildModel`, approving a plan in a session on a costlier model brings one line that names `/model <model>` and says that the switch reads the conversation once more. With `clearContextTokens`, a plan that comes up in a conversation of that many tokens or more brings one line about the "clear context" choice of Claude Code's approval dialog (`showClearContextOnPlanAccept` in its `settings.json`), with the effort and the model to build with. `ckit doctor` lists the values that are set.

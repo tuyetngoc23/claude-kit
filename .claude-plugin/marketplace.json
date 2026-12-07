@@ -4,7 +4,7 @@
   "owner": { "name": "tuyetngoc23" },
   "metadata": {
     "description": "Shared Claude Code tooling: session-aware verification, reuse detection across parallel sessions, a queue for sessions that run on their own, memory guard, install consent, project map and language policy",
-    "version": "0.2.1"
+    "version": "0.3.0"
   },
   "plugins": [
     {
