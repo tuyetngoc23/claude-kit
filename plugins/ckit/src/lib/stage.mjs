@@ -131,7 +131,12 @@ function collect(id, { files, withStaged, cwd = process.cwd(), dryRun }) {
 
   const peers = activeOthers(id).map((name) => [name, new Set(readManifest(name))]);
   const listedBy = (rel) => peers.filter(([, seen]) => seen.has(rel)).map(([name]) => name);
-  const result = { whole: [], part: [], left: [], none: [], dryRun };
+  const result = { whole: [], part: [], left: [], none: [], stray: [], dryRun };
+  // What a script or the user changed passes no hook: no stage takes it, so it is named.
+  if (all) {
+    const unknown = (rel) => !recorded.has(rel) && !listedBy(rel).length;
+    result.stray = [...(dirtyAmong(ROOT, ['.']) ?? [])].filter(unknown).sort();
+  }
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ckit-stage-'));
   const partBlobs = {};
   try {

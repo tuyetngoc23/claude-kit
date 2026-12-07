@@ -249,6 +249,24 @@ describe('ckit draft put: the file changed since the take', () => {
     assert.deepEqual(draftFiles(A), []);
   });
 
+  test('a session whose changes are committed is not named for what changed since', () => {
+    const C = 'cccccccc-0000-4000-8000-000000000003';
+    manifest.saveBaseline(C, 'src/a.ts');
+    write(file('src/a.ts'), lines({ 2: 'of c' }));
+    manifest.recordChanges(C, ['src/a.ts']);
+    git('commit', '-q', '-am', 'the work of c');
+    try {
+      take(A, ['src/a.ts'], { to: pad, cwd: root });
+      // C still has the file on record, so the change of B opens a ledger, and that one tells.
+      other('src/a.ts', lines({ 2: 'of c', 9: 'of b' }));
+      write(draftOf('src/a.ts'), lines({ 2: 'of c', 4: 'of a' }));
+      const { put: done } = put(A, { cwd: root });
+      assert.deepEqual(done, [{ rel: 'src/a.ts', how: 'merged', by: [B], lines: [[9, 9]] }]);
+    } finally {
+      git('reset', '-q', '--hard', 'HEAD~1');
+    }
+  });
+
   test('in the same place: nothing is put, not even the other files, and the draft is rebuilt', () => {
     take(A, ['src/a.ts', 'src/b.ts'], { to: pad, cwd: root });
     write(draftOf('src/a.ts'), lines({ 2: 'mine', 6: 'mine as well' }));

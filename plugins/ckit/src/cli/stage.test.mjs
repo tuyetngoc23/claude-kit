@@ -249,6 +249,32 @@ describe('ckit stage', () => {
     assert.equal(git('diff', '--cached', '--name-only'), '');
   });
 
+  test('changed files that no session recorded are named and stay unstaged', () => {
+    write(A, 'src/main.ts', 'export const main = 1;\n');
+    // What a script or the user changes passes no hook, so no session has it on record.
+    put('src/made.ts', 'export const made = 1;\n');
+    put('src/util.ts', util(TWO));
+    const hint =
+      '  not recorded for any session: 2 changed file(s), as after a script or a change by hand: src/made.ts, src/util.ts. `git add <files>` stages those that belong to this work.';
+    const mine = ckit(A, '--no-check');
+    assert.equal(mine.code, 0, mine.out + mine.err);
+    assert.equal(
+      mine.out.split('\n').slice(0, 3).join('\n'),
+      `ckit stage: staged 1 file(s) of session aaaaaaaa\n  whole file: src/main.ts\n${hint}`,
+    );
+    assert.equal(git('diff', '--cached', '--name-only'), 'src/main.ts\n');
+    git('commit', '-q', '-m', 'the work of a');
+    const none =
+      'ckit stage: nothing to stage: session aaaaaaaa has no uncommitted change of its own.';
+    assert.equal(ckit(A).out, `${none}\n${hint}\n`);
+    // A file of another session is that session's to stage: it is not named here.
+    write(B, 'src/made.ts', 'export const made = 2;\n');
+    assert.match(
+      ckit(A).out,
+      /: 1 changed file\(s\), as after a script or a change by hand: src\/util\.ts\./,
+    );
+  });
+
   test('the words it does not take, and a call without a session', () => {
     assert.match(ckit(A, '--help').out, /^usage: ckit stage \[<file>…\]/);
     const unknown = ckit(A, '--all');

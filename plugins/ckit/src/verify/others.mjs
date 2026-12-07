@@ -2,6 +2,7 @@
 // a change here that breaks work there is to be seen before either of them is committed.
 import path from 'node:path';
 import { dirtyAmong } from '../lib/ledger-merge.mjs';
+import { stillHolds } from '../lib/ledger.mjs';
 import { isSessionId, readManifest } from '../lib/manifest.mjs';
 import { activeOthers } from '../lib/overlap.mjs';
 import { IN_GIT, ROOT } from '../lib/root.mjs';
@@ -14,18 +15,33 @@ const FILE_OF = /^(.+?):\d+:\d+ /;
 // means that session is in a turn right now. Nothing when no other session has such files.
 export async function othersWork(sessionId) {
   if (!IN_GIT || !isSessionId(sessionId)) return NONE;
-  const owners = new Map();
+  const listed = new Map();
   for (const id of activeOthers(sessionId))
-    for (const rel of readManifest(id)) if (!owners.has(rel)) owners.set(rel, id);
+    for (const rel of readManifest(id)) listed.set(rel, [...(listed.get(rel) ?? []), id]);
+  if (!listed.size) return NONE;
+  const dirty = dirtyAmong(ROOT, [...listed.keys()]);
+  const owners = new Map();
+  for (const [rel, ids] of listed) {
+    if (owners.size >= MAX_FILES) break;
+    const owner = dirty?.has(rel) ? ownerOf(rel, ids) : null;
+    if (owner) owners.set(rel, owner);
+  }
   if (!owners.size) return NONE;
-  const dirty = dirtyAmong(ROOT, [...owners.keys()]);
-  const rels = [...owners.keys()].filter((rel) => dirty?.has(rel)).slice(0, MAX_FILES);
-  if (!rels.length) return NONE;
-  const sessions = await describe(new Set(rels.map((rel) => owners.get(rel))));
+  const sessions = await describe(new Set(owners.values()));
   return {
-    files: rels.map((rel) => path.join(ROOT, rel)),
+    files: [...owners.keys()].map((rel) => path.join(ROOT, rel)),
     of: (rel) => sessions.get(owners.get(rel)) ?? null,
   };
+}
+
+// A record stays for hours after its changes were committed. Where a ledger says who still has
+// changes in the file, it decides; when none of `ids` has, the file is not their work.
+function ownerOf(rel, ids) {
+  try {
+    return ids.find((id) => stillHolds(rel, [id]) !== false) ?? null;
+  } catch {
+    return ids[0];
+  }
 }
 
 // The queue knows a session's name and whether its turn is open; without it the id has to do.

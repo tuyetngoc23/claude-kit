@@ -48,6 +48,7 @@ You are told once in a turn. From then on:
 - **Commit with `ckit stage`**, when the user's message asked for git: `ckit stage`, then `git commit -m "…"` with no file names and no `-a`. It stages what this session changed and, of a file both sessions changed, only this session's part; the changes of the other session stay unstaged. Then it checks that the staged files stand on their own:
   - `[FAIL] staged types` or `staged imports`: the commit would need something that stays behind. Do not commit. Change your files so that they need nothing unstaged and stage again, or tell the user what is missing.
   - `left out: <file>`: the changes of the two sessions touch there and cannot be told apart. The file goes in after the other session committed its part (run `ckit stage` again then), or the user commits both together. Say so; do not `git add` the file.
+  - `not recorded for any session: <files>`: a script, a tool or the user changed them, and no hook saw it. `git add <files>` those that belong to your work, and leave the rest.
   - `git restore --staged -- <files>` undoes a stage.
 - **`ckit verify` type-checks the other session's uncommitted files with yours.** `[FAIL] other sessions`: your change breaks a file of theirs. Keep what that file relies on, or tell the user what the other session has to change. `[warn] other sessions`: not yours to fix; mention it.
 

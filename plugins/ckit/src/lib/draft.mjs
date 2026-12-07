@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { draftDir, readDrafts } from './draft-call.mjs';
 import { changedRanges, merge3 } from './ledger-merge.mjs';
-import { handOverAll, open } from './ledger.mjs';
+import { handOverAll, holders, open } from './ledger.mjs';
 import { baselineFile, readManifest, recordChanges, saveBaseline } from './manifest.mjs';
 import { activeOthers, foreignChanges, sharedWith } from './overlap.mjs';
 import { ROOT } from './root.mjs';
@@ -151,14 +151,23 @@ const REFUSED = {
     `the draft of ${rel} still holds a place marked with both versions (${draft}). Settle each one and remove the marker lines, then put again.`,
 };
 
-// Whose changes a merge kept: the other sessions that recorded the file.
+// Whose changes a merge kept: who holds a part of the file by the ledger. Without one, the
+// other sessions that recorded it, and such a record stays for hours after a commit.
 function editors(id) {
+  let others = [];
   try {
-    const others = activeOthers(id).map((name) => [name, new Set(readManifest(name))]);
-    return (rel) => others.filter(([, files]) => files.has(rel)).map(([name]) => name);
+    others = activeOthers(id).map((name) => [name, new Set(readManifest(name))]);
   } catch {
-    return () => [];
+    others = [];
   }
+  const listed = (rel) => others.filter(([, files]) => files.has(rel)).map(([name]) => name);
+  return (rel) => {
+    try {
+      return holders(rel)?.filter((name) => name !== id) ?? listed(rel);
+    } catch {
+      return listed(rel);
+    }
+  };
 }
 
 // What the session guard does around an edit, done here because no hook can read which files

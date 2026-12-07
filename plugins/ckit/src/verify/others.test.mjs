@@ -60,6 +60,7 @@ fs.writeFileSync(
   JSON.stringify({ memoryGuard: { enabled: false } }),
 );
 const manifest = await import('../lib/manifest.mjs');
+const ledger = await import('../lib/ledger.mjs');
 const { QUEUE_DIR, SESSIONS_DIR } = await import('../lib/root.mjs');
 const { compilerFor } = await import('../lib/typescript.mjs');
 const { node } = await import('./adapters/node.mjs');
@@ -97,6 +98,21 @@ async function check(others) {
 }
 
 describe('othersWork', () => {
+  test('a record of changes that are committed makes no session the owner of a file', async () => {
+    // It sorts before B, so a list of records alone would name it.
+    const OLD = '0ccccccc-0000-4000-8000-000000000003';
+    manifest.recordChanges(OLD, ['src/b.ts']);
+    change(B, 'src/b.ts', B_MORE);
+    ledger.open('src/b.ts', B, [], manifest.baselineFile(B, 'src/b.ts'));
+    // B has this one on record as well, but what it holds now is the work of A alone.
+    manifest.recordChanges(B, ['src/c.ts']);
+    change(A, 'src/c.ts', 'export const c: number = 4;\n');
+    ledger.open('src/c.ts', A, [], manifest.baselineFile(A, 'src/c.ts'));
+    const others = await othersWork(A);
+    assert.deepEqual(others.files, [abs('src/b.ts')]);
+    assert.deepEqual(others.of('src/b.ts'), { label: 'session bbbbbbbb', open: false });
+  });
+
   test('names the uncommitted files of the other sessions, and whose they are', async () => {
     assert.deepEqual((await othersWork(A)).files, []);
     change(B, 'src/b.ts', B_MORE);

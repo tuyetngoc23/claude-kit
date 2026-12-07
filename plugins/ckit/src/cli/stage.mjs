@@ -70,12 +70,18 @@ export async function run(argv) {
   return result.left.some(unexpected) || !sound ? 1 : 0;
 }
 
-function report(id, { whole, part, left, none, dryRun }, call) {
+function report(id, { whole, part, left, none, stray, dryRun }, call) {
   const staged = whole.length + part.length;
   const verb = dryRun ? 'would stage' : 'staged';
+  const unrecorded = stray.length
+    ? [
+        `  not recorded for any session: ${stray.length} changed file(s), as after a script or a change by hand: ${some(stray)}. \`git add <files>\` stages those that belong to this work.`,
+      ]
+    : [];
   if (!staged && !left.length)
     return [
       `ckit stage: nothing to stage: ${call.files.length ? 'these files hold' : `session ${short(id)} has`} no uncommitted change of its own.`,
+      ...unrecorded,
     ];
   const lines = [`ckit stage: ${verb} ${staged} file(s) of session ${short(id)}`];
   if (whole.length) lines.push(`  whole file: ${some(whole.map((entry) => entry.rel))}`);
@@ -97,7 +103,7 @@ function report(id, { whole, part, left, none, dryRun }, call) {
     lines.push(
       '  A file left out can be committed after the other session has committed its part (run `ckit stage` again then), or the user commits the changes of both sessions together.',
     );
-  return lines;
+  return [...lines, ...unrecorded];
 }
 
 // The compiler runs under the memory guard; without TypeScript files the check is a few reads.
