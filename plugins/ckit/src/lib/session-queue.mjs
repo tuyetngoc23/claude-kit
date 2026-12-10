@@ -15,6 +15,9 @@ const GATE = path.join(QUEUE_DIR, 'gate');
 const TICKET = /^(\d+)\.json$/;
 const POLL_MS = 500;
 const WAIT_MINUTES = 45;
+// The first wait of a turn is this short where a user watches: the session then says whom it
+// waits for, before it waits long. Long enough for a turn that is about to end.
+const TELL_MS = 20_000;
 // Claude Code ends a hook at the timeout in hooks.json (12 hours): one wait stays below it.
 const MAX_WAIT_MINUTES = 715;
 // A ticket last written this long before the machine started has no running process behind it.
@@ -28,6 +31,11 @@ const WIDE_MS = 30 * 60_000;
 const WIDE_RETRY_MS = 5 * 60_000;
 
 const positive = (value) => (Number(value) > 0 ? Number(value) : null);
+
+// More sessions at once than this were never tried; any other value means one at a time.
+export const MAX_LANES = 4;
+const lanesOf = (value) =>
+  Number.isInteger(Number(value)) && value >= 1 && value <= MAX_LANES ? Number(value) : 1;
 
 // `raw` is the `sessionQueue` part of the config. The two variables let a test run in milliseconds.
 export function queueSettings(raw = {}, env = process.env) {
@@ -44,8 +52,9 @@ export function queueSettings(raw = {}, env = process.env) {
     gitEveryMs: pollMs * 20,
     watchMs: pollMs * 20,
     stickyMs: pollMs * 4,
+    tellMs: positive(env.CLAUDE_KIT_QUEUE_TELL_MS) ?? TELL_MS,
     // How many sessions work in the directory at the same time (`sideBySide`).
-    lanes: Number(raw?.sideBySide) === 2 ? 2 : 1,
+    lanes: lanesOf(raw?.sideBySide),
   };
 }
 
@@ -63,6 +72,12 @@ export function readStatus(file, pid) {
     return null;
   }
 }
+
+// `shell`: the turn is over and a command it left in the background still runs. A place and a
+// wait last as long as the turn, not as long as that command.
+const RESTING = new Set(['idle', 'shell']);
+const restingSince = (status) =>
+  RESTING.has(status?.status) ? Number(status.statusUpdatedAt ?? status.updatedAt) || 0 : 0;
 
 // The Claude Code process a hook belongs to: its parent, or the pid Claude Code exports when a
 // shell stands in between. `born` tells it from a later process that got the same pid.
@@ -312,12 +327,19 @@ export const liveWaits = ({ data }) =>
     .filter(([pid, wait]) => Date.now() - wait.at < MAX_WAIT_MINUTES * 60_000 && answers(+pid))
     .map(([pid, wait]) => ({ pid, ...wait }));
 
+// The waits of hooks that are gone without having taken their note off: the user stopped the
+// call while it waited.
+export const leftWaits = ({ data }) =>
+  Object.entries(data.waits ?? {})
+    .filter(([pid, wait]) => Date.now() - wait.at < MAX_WAIT_MINUTES * 60_000 && !answers(+pid))
+    .map(([pid, wait]) => ({ pid, ...wait }));
+
 // True when the owner's turn has ended after `at`. A stop that was sent back ends no turn, so
 // the status file counts where there is one, and the mark of the Stop hook where there is none.
 function endedSince({ data }, at) {
   const status = readStatus(data.statusFile, data.pid);
   if (!status?.status) return (data.closed ?? 0) > at;
-  return status.status === 'idle' && Number(status.statusUpdatedAt ?? status.updatedAt) > at;
+  return restingSince(status) > at;
 }
 
 // True while a session waits to have the directory to itself, or runs the command it waited for.
@@ -330,8 +352,10 @@ function shut(ticket) {
   return Boolean(retry || runs) && !endedSince(ticket, Math.max(retry, runs));
 }
 
-// A ticket starts work among the first `lanes` of the queue, unless one ahead keeps others out.
-const mayStart = (queue, at, lanes) => at >= 0 && at < lanes && !queue.slice(0, at).some(shut);
+// A ticket starts work among the first `lanes` of the queue, unless another keeps others out:
+// one that got its place first may come later in the queue.
+const mayStart = (queue, at, lanes) =>
+  at >= 0 && at < lanes && !queue.some((ticket, index) => index !== at && shut(ticket));
 
 // Finds this process's ticket, or makes one at the end of the queue, and notes that its owner
 // is at work. Inside the gate, so two sessions never both come out as the first.
@@ -374,6 +398,24 @@ export function removeIfSame(seen) {
     fs.rmSync(seen.file, { force: true });
     return true;
   });
+}
+
+// Gone for certain, without the look at the process's birth that costs a `ps` run without /proc.
+export const surelyGone = (ticket) =>
+  ticket.mtimeMs < Date.now() - os.uptime() * 1000 - BOOT_SLACK_MS || !answers(ticket.data.pid);
+
+// Takes the tickets of sessions that are gone for certain out of the queue, and returns the rest:
+// nobody waits for a place while fewer sessions than places are here, so nobody else removes them.
+export function clearGone(tickets) {
+  const gone = new Set(tickets.filter(surelyGone));
+  for (const ticket of gone) {
+    try {
+      removeIfSame(ticket);
+    } catch {
+      // A gate that stayed busy: the ticket goes at the next call.
+    }
+  }
+  return gone.size ? tickets.filter((ticket) => !gone.has(ticket)) : tickets;
 }
 
 // Takes the ticket with this number out of the queue, whatever its state: the user's decision.
@@ -421,8 +463,7 @@ export function noteAhead(owner, head) {
 // the same pid, costs a `ps` run where there is no /proc: `memo` spaces those looks out.
 export function ownerAlive(ticket, memo = null, everyMs = 0) {
   const { pid, born } = ticket.data;
-  if (ticket.mtimeMs < Date.now() - os.uptime() * 1000 - BOOT_SLACK_MS) return false;
-  if (!answers(pid)) return false;
+  if (surelyGone(ticket)) return false;
   if (memo?.alivePid === pid && Date.now() - memo.aliveAt < everyMs) return true;
   const alive = isAlive(pid) && sameBirth(born, startTicks(pid));
   if (memo && alive) Object.assign(memo, { alivePid: pid, aliveAt: Date.now() });
@@ -435,9 +476,8 @@ export function turnOf(ticket, { watchedMs = 0, watchMs = Infinity, memo, aliveE
   if (!ownerAlive(ticket, memo, aliveEveryMs)) return { state: 'gone', status: null };
   const status = readStatus(ticket.data.statusFile, ticket.data.pid);
   if (status?.status) {
-    const at = Number(status.statusUpdatedAt ?? status.updatedAt) || 0;
-    // An idle status older than the owner's last work is from before the turn that runs now.
-    const over = status.status === 'idle' && at > ticket.mtimeMs;
+    // A resting status older than the owner's last work is from before the turn that runs now.
+    const over = restingSince(status) > ticket.mtimeMs;
     return { state: over ? 'over' : 'open', status };
   }
   // Without a status file only the Stop hook tells, and another hook may still keep the turn
@@ -522,9 +562,15 @@ export async function waitForTurn(
         judged.push({ head, ...verdict });
       }
       if (judged.length < Math.min(ahead.length, lanes)) continue;
-      if (judged.length) {
+      // A free place that is not given: a session at work keeps the directory to itself.
+      const alone = mine && ahead.length < lanes ? queue.filter(shut) : [];
+      const inWay = [
+        ...alone.map((head) => ({ head, turn: turnOf(head), alone: true })),
+        ...judged.filter(({ head }) => !alone.includes(head)),
+      ];
+      if (inWay.length) {
         const place = { place: ahead.length + 1, count: queue.length };
-        held = { ...judged[0], ...place, others: judged.slice(1) };
+        held = { ...inWay[0], ...place, others: inWay.slice(1) };
       }
       for (const { head } of judged) {
         if (noted.get(head.seq) === head.raw) continue;
@@ -550,13 +596,14 @@ export function listed(files, shown = 8) {
 }
 
 // One clause on why the first ticket still holds the directory, for a message and for `ckit queue`.
-export function whyHeld({ turn, pending }) {
+export function whyHeld({ turn, pending, alone = false }) {
   if (turn.state === 'gone')
-    return 'its process is gone; the next call of a waiting session removes it';
+    return 'its process is gone; the next call of a session here removes it';
+  if (alone) return 'keeps the directory to itself for a command';
   if (turn.state === 'open') {
     const status = turn.status?.status;
     if (status === 'waiting') return `waits for the user (${turn.status.waitingFor ?? 'a prompt'})`;
-    if (status === 'idle') return 'is starting a turn';
+    if (RESTING.has(status)) return 'is starting a turn';
     return status && status !== 'busy' ? `is at work (${status})` : 'is at work';
   }
   if (pending?.state === 'pending') {

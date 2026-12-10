@@ -23,24 +23,30 @@ export async function othersWork(sessionId) {
   const owners = new Map();
   for (const [rel, ids] of listed) {
     if (owners.size >= MAX_FILES) break;
-    const owner = dirty?.has(rel) ? ownerOf(rel, ids) : null;
-    if (owner) owners.set(rel, owner);
+    const holding = dirty?.has(rel) ? ownersOf(rel, ids) : [];
+    if (holding.length) owners.set(rel, holding);
   }
   if (!owners.size) return NONE;
-  const sessions = await describe(new Set(owners.values()));
+  const sessions = await describe(new Set([...owners.values()].flat()));
   return {
     files: [...owners.keys()].map((rel) => path.join(ROOT, rel)),
-    of: (rel) => sessions.get(owners.get(rel)) ?? null,
+    // A file of several sessions is half done while one of them is in a turn.
+    of(rel) {
+      const all = (owners.get(rel) ?? []).map((id) => sessions.get(id)).filter(Boolean);
+      if (!all.length) return null;
+      const label = all.map((one) => one.label).join(' and ');
+      return { label, open: all.some((one) => one.open) };
+    },
   };
 }
 
 // A record stays for hours after its changes were committed. Where a ledger says who still has
 // changes in the file, it decides; when none of `ids` has, the file is not their work.
-function ownerOf(rel, ids) {
+function ownersOf(rel, ids) {
   try {
-    return ids.find((id) => stillHolds(rel, [id]) !== false) ?? null;
+    return ids.filter((id) => stillHolds(rel, [id]) !== false);
   } catch {
-    return ids[0];
+    return ids.slice(0, 1);
   }
 }
 

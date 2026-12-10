@@ -146,7 +146,8 @@ function queueLine(config) {
   const queue = tickets.length
     ? `${tickets.length} in the queue, first ${labelOf(tickets[0])}`
     : 'nobody in the queue';
-  const how = settings.lanes > 1 ? 'work two at a time' : 'take turns';
+  const atOnce = { 2: 'two', 3: 'three', 4: 'four' }[settings.lanes];
+  const how = atOnce ? `work ${atOnce} at a time` : 'take turns';
   return `sessionQueue ${String(settings.enabled)} · release ${settings.release} · ${modes} and headless runs ${how} · a call waits ${Math.round(settings.sliceMs / 60_000)} min at a time · ${queue}`;
 }
 

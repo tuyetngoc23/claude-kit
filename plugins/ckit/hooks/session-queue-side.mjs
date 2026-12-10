@@ -1,7 +1,15 @@
-// The session queue under sessionQueue.sideBySide 2, loaded by session-queue-handler.mjs in
-// place of its own flow: a call waits only for a file the other session's open turn holds.
+// The session queue with sessionQueue.sideBySide above 1, loaded by session-queue-handler.mjs in
+// place of its own flow: a call waits only for a file that another session's open turn holds.
 import { GIT_ROOT, ROOT } from '../src/lib/root.mjs';
-import { afterWait, gaveUp, judge, KEEP_WAITING } from './session-queue-handler.mjs';
+import {
+  afterWait,
+  gaveUp,
+  guardSays,
+  dropLabel,
+  KEEP_WAITING,
+  tellFirstMs,
+  withLabel,
+} from './session-queue-handler.mjs';
 import * as text from './session-queue-text.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
@@ -11,8 +19,12 @@ const STOP_GIT_MS = 5000;
 const print = (value) => process.stdout.write(JSON.stringify(value));
 const tell = (fields) => print({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } });
 const deny = (reason) => tell({ permissionDecision: 'deny', permissionDecisionReason: reason });
+const ask = (reason) => tell({ permissionDecision: 'ask', permissionDecisionReason: reason });
 const working = (tickets, mine) =>
   tickets.filter((ticket) => ticket.data.granted && ticket.seq !== mine?.seq);
+// A session in the way as it was judged, with the further ones behind it.
+const allOf = (held) => (held ? [held, ...(held.others ?? [])] : []);
+const nameOf = (queue, entry) => queue.labelOf(entry.ticket, entry.turn.status);
 
 export async function run(input, ctx) {
   if (input.hook_event_name === 'PreToolUse') return before(input, ctx);
@@ -26,9 +38,10 @@ async function before(input, ctx, again = false) {
   if (!EDIT_TOOLS.has(tool) && !SHELL_TOOLS.has(tool)) return;
   const mode = input.permission_mode;
   const takes = queue.takesPart(mode, settings, env);
-  const tickets = queue.readQueue();
+  const tickets = queue.clearGone(queue.readQueue());
   const mine = tickets.find((ticket) => queue.isMine(ticket, owner));
   if (!mine && !takes) return;
+  await dropLabel(ctx, mine);
   const { classify } = await import('../src/lib/session-queue-class.mjs');
   const about = { cwd: input.cwd || ROOT, sessionId: owner.sessionId };
   const call = classify(tool, input.tool_input, about);
@@ -63,20 +76,46 @@ async function before(input, ctx, again = false) {
 // No place among the sessions at work yet: the call waits for one, like a turn in the queue.
 async function forPlace(input, ctx, state, held, round) {
   const { settings, queue, owner } = ctx;
-  if (await refusedAnyway(input, owner)) {
+  // What the session guard refuses anyway is not worth a wait, nor a place in the queue; what
+  // it asks the user is asked now, and runs with their yes.
+  const says = await guardSays(input, ctx);
+  if (says) {
     if (state.created) queue.leave(owner);
+    const who = holders(queue, held) || 'other sessions work here';
+    const many = working(queue.readQueue()).length > 1;
+    if (says.ask) ask(text.askNow(says.ask, who, round.call.kind === 'wide', many));
     return;
   }
   const answer = (found) => deny(text.placeWait(holders(queue, found), found, pushed(settings)));
   if (sticky(state.mine, settings)) return answer(held);
   const entry = { mode: input.permission_mode, turn: round.turn };
-  const waited = await queue.waitForTurn(owner, settings, entry);
+  const first = tellFirstMs(input, state.mine, ctx);
+  const slice = first ? { ...settings, sliceMs: first } : settings;
+  const ahead = allOf(held).map((found) => found.head);
+  const waited = await withLabel(ctx, ahead, () => queue.waitForTurn(owner, slice, entry));
   if (waited.outcome === 'granted')
     return atWork(input, ctx, waited.state, { ...round, rounds: waited.rounds });
   // Nobody is left to hear the answer of a hook whose Claude process has ended.
   if (waited.outcome === 'orphan') return;
-  queue.mark(owner, { denied: { at: Date.now(), prompt: input.prompt_id ?? null } });
-  answer(waited.held ?? held);
+  const note = { denied: { at: Date.now(), prompt: input.prompt_id ?? null } };
+  if (!first) {
+    queue.mark(owner, note);
+    return answer(waited.held ?? held);
+  }
+  queue.mark(owner, { ...note, waitTold: input.prompt_id ?? 'turn' });
+  const who = holders(queue, waited.held ?? held) || 'other sessions work here';
+  deny(text.tellFirst('for a place in this directory', who, settings.sliceMs));
+}
+
+// Who holds up a call of a session at work, in one clause for the user.
+function inTheWay(queue, held, wide) {
+  const all = allOf(held);
+  if (!all.length) return 'another session works here';
+  const changed = (entry) =>
+    wide ? '' : ` and changed ${queue.listed(entry.files)} in the turn it is in`;
+  return all
+    .map((entry) => `${nameOf(queue, entry)} ${queue.whyHeld(entry)}${changed(entry)}`)
+    .join('; ');
 }
 
 const pushed = (settings) => settings.release === 'pushed' && Boolean(GIT_ROOT);
@@ -87,13 +126,6 @@ const holders = (queue, held) =>
     .map((entry) => `${queue.labelOf(entry.head, entry.turn.status)} ${queue.whyHeld(entry)}`)
     .join('; ');
 
-// What the session guard refuses anyway is not worth a wait, nor a place in the queue.
-async function refusedAnyway(input, owner) {
-  if (!SHELL_TOOLS.has(input.tool_name)) return false;
-  const judged = await judge(input, owner.sessionId).catch(() => null);
-  return judged?.verdict.decision === 'deny';
-}
-
 // Calls of one message come one after the other: the ones behind a call that was sent back go
 // back at once, or the model would hear of the first only after a wait for each.
 function sticky(mine, settings) {
@@ -102,13 +134,18 @@ function sticky(mine, settings) {
   return Boolean(denied) && started - denied.at < settings.stickyMs;
 }
 
-// This session is one of those at work here. A call that changes files passes when the other
-// session's open turn holds none of them; one that needs the directory to itself when it is alone.
+// This session is one of those at work here. A call that changes files passes when no other
+// open turn holds one of them; one that needs the directory to itself when it is alone.
 async function atWork(input, ctx, state, round) {
   const { settings, queue, owner } = ctx;
   const { call, turn, takes } = round;
   const lanes = await import('../src/lib/session-queue-lanes.mjs');
   const said = lanes.takeNotes(owner.pid);
+  if (queue.leftWaits(state.mine).length) {
+    // A hook the user stopped left its wait behind: the session hears once what it waited for.
+    if (state.mine.data.blocked) said.push(text.stoppedWait(state.mine.data.blocked));
+    lanes.dropLeft(owner);
+  }
   const fresh = state.grantedNow && state.mine.data.ahead?.length > 0;
   // After a wait, in this call or in one that was sent back, what was judged then is out of date.
   let waited = fresh || (round.rounds ?? 0) > 0;
@@ -134,20 +171,51 @@ async function atWork(input, ctx, state, round) {
     const want = { claims: call.claims, wide: call.kind === 'wide', turn };
     let passed = await lanes.waitToPass(owner, { ...settings, sliceMs: 0 }, want);
     if (passed.outcome === 'slice') {
-      if (await refusedAnyway(input, owner)) return out();
+      const says = await guardSays(input, ctx);
+      if (says?.deny) return out();
+      if (says?.ask) {
+        // The user answers for this call, as for one of a session they attend to.
+        const inWay = allOf(passed.held);
+        const who = inWay.length
+          ? inWay.map((entry) => `${nameOf(queue, entry)} ${queue.whyHeld(entry)}`).join('; ')
+          : 'another session works here';
+        lanes.claim({ owner }, call.claims, turn);
+        await handOver(owner.sessionId, call.claims);
+        notes(input, ctx, mine, said, fresh);
+        const reason = text.askNow(says.ask, who, want.wide, inWay.length > 1);
+        return out({ decision: 'ask', reason });
+      }
       const answer = (held) => {
-        const who = held ? queue.labelOf(held.ticket, held.turn.status) : 'another session';
+        const who = held ? nameOf(queue, held) : 'another session';
         const waits = want.wide ? text.wideWait : text.fileWait;
-        deny(waits(who, held ?? { turn: { state: 'open' }, files: call.claims }));
+        const more = allOf(held).slice(1);
+        deny(
+          waits(
+            who,
+            held ?? { turn: { state: 'open' }, files: call.claims },
+            more.map((entry) => ({ who: nameOf(queue, entry), held: entry })),
+          ),
+        );
       };
       if (sticky(mine, settings)) return answer(passed.held);
       const first = passed.held;
-      passed = await lanes.waitToPass(owner, settings, want);
+      const short = tellFirstMs(input, mine, ctx);
+      const slice = short ? { ...settings, sliceMs: short } : settings;
+      const ahead = allOf(first).map((found) => found.ticket);
+      passed = await withLabel(ctx, ahead, () => lanes.waitToPass(owner, slice, want));
       if (passed.outcome === 'slice') {
         const held = passed.held ?? first;
         const note = { at: Date.now(), prompt: input.prompt_id ?? null, wide: want.wide };
-        queue.mark(owner, { denied: { ...note, files: held?.files ?? call.claims } });
-        return answer(held);
+        const denied = { ...note, files: held?.files ?? call.claims };
+        if (!short) {
+          queue.mark(owner, { denied });
+          return answer(held);
+        }
+        queue.mark(owner, { denied, waitTold: input.prompt_id ?? 'turn' });
+        const what = want.wide
+          ? 'until this session is alone here, because the command changes the branch or the whole working tree'
+          : 'for the end of another turn';
+        return deny(text.tellFirst(what, inTheWay(queue, held, want.wide), settings.sliceMs));
       }
     }
     if (passed.outcome === 'orphan') return;
@@ -159,7 +227,7 @@ async function atWork(input, ctx, state, round) {
     waited ||= passed.rounds > 0 || Boolean(passed.blocked);
     if (passed.yielded) {
       const who = queue.labelOf(passed.yielded.ticket, passed.yielded.turn.status);
-      said.push(text.yielded(who, passed.yielded.files));
+      said.push(text.yielded(who, passed.yielded.files, passed.yielded.ring));
     } else if (passed.blocked) {
       const { at, label: who, since, files: held = [] } = passed.blocked;
       const files = [...new Set([...held, ...queue.changedSince(since)])];
@@ -167,9 +235,9 @@ async function atWork(input, ctx, state, round) {
     }
   }
   notes(input, ctx, mine, said, fresh);
-  // After the wait, not before it: what the other session changed until now is its own part.
+  // After the wait, not before it: what another session changed until now is its own part.
   if (call.kind === 'files') await handOver(owner.sessionId, call.claims);
-  const beside = working(queue.readQueue(), mine);
+  const beside = working(queue.clearGone(queue.readQueue()), mine);
   if (call.kind === 'wide' || (call.watch && beside.length)) {
     const watch = await import('../src/lib/session-queue-watch.mjs');
     const about = { sessionId: owner.sessionId, seq: mine.seq, wide: call.kind === 'wide' };
@@ -180,28 +248,35 @@ async function atWork(input, ctx, state, round) {
 }
 
 // What a session at work is told without having asked: once after it got its place, and once
-// in a turn that another session works beside it or that others wait for a place.
+// in a turn who works beside it and that others wait for a place.
 function notes(input, { settings, queue, owner }, mine, said, fresh) {
-  const tickets = queue.readQueue();
+  const tickets = queue.clearGone(queue.readQueue());
   const beside = working(tickets, mine);
-  const who = beside.map((ticket) => queue.labelOf(ticket)).join(' and ');
+  const names = (list) => list.map((ticket) => queue.labelOf(ticket));
   if (fresh) {
     const { at, ahead, seen } = mine.data;
     const waited = { waitedMs: Date.now() - at, ahead, files: queue.changedSince(seen) };
-    said.push(text.placed({ ...waited, beside: who }));
+    said.push(text.placed({ ...waited, beside: text.series(names(beside)) }));
   }
   if (input.agent_id) return;
   const waiting = tickets.filter((ticket) => !ticket.data.granted).length;
   const about = pushed(settings) ? waiting : 0;
   if (!beside.length && !about) return;
-  const told = [input.prompt_id ?? 'turn', ...beside.map((ticket) => ticket.seq), about ? 'w' : ''];
-  if (mine.data.told === told.join('|')) return;
-  queue.mark(owner, { told: told.join('|') });
-  if (beside.length) said.push(text.sideNote(who));
-  if (about) said.push(text.waitersNote(waiting));
+  const prompt = input.prompt_id ?? 'turn';
+  const told = mine.data.told?.prompt === prompt ? mine.data.told : { seqs: [], waiters: false };
+  const arrived = beside.filter((ticket) => !told.seqs.includes(ticket.seq));
+  const waiters = about > 0 && !told.waiters;
+  if (!arrived.length && !waiters) return;
+  const seqs = [...told.seqs, ...arrived.map((ticket) => ticket.seq)];
+  queue.mark(owner, { told: { prompt, seqs, waiters: told.waiters || waiters } });
+  // The whole note while none of those beside was named in this turn, one line for a newcomer.
+  const whole = arrived.length === beside.length;
+  if (arrived.length)
+    said.push(whole ? text.sideNote(names(beside)) : text.alsoBeside(names(arrived)));
+  if (waiters) said.push(text.waitersNote(waiting));
 }
 
-// A file that two sessions changed has a ledger of who changed which part: `ckit stage` reads
+// A file that several sessions changed has a ledger of who changed which part: `ckit stage` reads
 // it. `changed` are the files of a change that has already happened, as the watch saw them.
 async function handOver(sessionId, rels, changed = null) {
   try {
@@ -218,14 +293,19 @@ async function handOver(sessionId, rels, changed = null) {
 }
 
 async function turnEnd(input, { settings, queue, owner }) {
-  const tickets = queue.readQueue();
+  const tickets = queue.clearGone(queue.readQueue());
   const mine = tickets.find((ticket) => queue.isMine(ticket, owner));
   if (!mine) return;
   const stops = { closed: Date.now(), closedBefore: mine.data.closed ?? 0 };
   queue.mark(owner, stops, { keepTime: true });
   if (input.hook_event_name !== 'Stop') return;
-  if (gaveUp(input, mine, tickets[0], { lanes: settings.lanes }))
-    return print({ decision: 'block', reason: mine.data.granted ? text.KEEP_CALL : KEEP_WAITING });
+  if (gaveUp(input, mine, tickets[0], { lanes: settings.lanes })) {
+    const beside = working(tickets, mine).length;
+    return print({
+      decision: 'block',
+      reason: mine.data.granted ? text.keepCall(beside) : KEEP_WAITING,
+    });
+  }
   const waiting = tickets.filter((ticket) => !ticket.data.granted).length;
   if (!mine.data.granted || !waiting || !pushed(settings)) return;
   const files = queue.pendingFiles(mine);
@@ -265,14 +345,17 @@ export async function afterShell(toolUseId, sessionId) {
     const me = mine ? queue.labelOf(mine) : `session ${sessionId.slice(0, 8)}`;
     const groups = new Map();
     for (const { rel, owners, first } of seen.touched) {
-      const ticket = tickets.find(({ data }) => owners.some((id) => data.sessions.includes(id)));
-      const atIt = ticket?.data.granted && ticket.data.turn?.files.includes(rel);
-      const open = atIt && queue.turnOf(ticket).state === 'open';
-      // Told once: when this session comes to the file, or while the other still works on it.
-      if (!first && !open) continue;
-      const who = ticket ? queue.labelOf(ticket) : `session ${owners[0].slice(0, 8)}`;
-      const group = groups.get(who) ?? { ticket, files: [] };
-      groups.set(who, { ...group, files: [...group.files, rel] });
+      // Every session with a part in the file is told, not only the first one found.
+      const theirs = tickets.filter(({ data }) => owners.some((id) => data.sessions.includes(id)));
+      for (const ticket of theirs.length ? theirs : [null]) {
+        const atIt = ticket?.data.granted && ticket.data.turn?.files.includes(rel);
+        const open = atIt && queue.turnOf(ticket).state === 'open';
+        // Told once: when this session comes to the file, or while the other still works on it.
+        if (!first && !open) continue;
+        const who = ticket ? queue.labelOf(ticket) : `session ${owners[0].slice(0, 8)}`;
+        const group = groups.get(who) ?? { ticket, files: [] };
+        groups.set(who, { ...group, files: [...group.files, rel] });
+      }
     }
     const lines = [];
     for (const [who, { ticket, files }] of groups) {
@@ -280,7 +363,7 @@ export async function afterShell(toolUseId, sessionId) {
       if (ticket && ticket.seq !== mine?.seq)
         leaveNote(ticket.data.pid, text.touchedByOther(me, files));
     }
-    const shared = [...groups.values()].flatMap((group) => group.files);
+    const shared = [...new Set([...groups.values()].flatMap((group) => group.files))];
     return { rels: seen.rels, shared, context: lines.join('\n') };
   } finally {
     seen.done();

@@ -389,12 +389,39 @@ describe('side by side: a third session', () => {
 describe('side by side: a command that needs the directory to itself', () => {
   const post = (session, command, id) =>
     event(session, 'PostToolUse', 'Bash', { command }, { tool_use_id: id });
+  // A git write nobody asked for and an install are questions for the user. In a run that
+  // nobody watches there is nobody to answer, and the call waits like any other.
+  const ALONE = { env: { CLAUDE_CODE_SESSION_ATTENDED: '0' } };
+  const SLOW_ALONE = { env: { ...SLOW.env, ...ALONE.env } };
+
+  test('what the session guard asks the user is asked at once, without the wait', async () => {
+    const { b } = await pair();
+    const asked = await call(b, bash(b, 'git switch -c feat/side'));
+    assert.equal(told(asked).permissionDecision, 'ask');
+    assert.match(
+      reason(asked),
+      /\nsession queue: this command would wait: fix-a \(aaaaaaaa\) [^\n]*\. With your yes it runs now, without that wait, and it changes the branch or the whole working tree under the session at work here\.$/,
+    );
+    assert.equal(ticketOf(b).data.denied, undefined);
+    assert.deepEqual(queue.liveWaits(ticketOf(b)), []);
+    // A session without a place is asked as well, and holds no ticket for that call.
+    const c = await claude(C);
+    const third = await call(c, bash(c, 'git pull'));
+    assert.equal(told(third).permissionDecision, 'ask');
+    assert.match(
+      reason(third),
+      /\nsession queue: this command would wait: [^\n]*fix-a \(aaaaaaaa\)/,
+    );
+    assert.equal(ticketOf(c), undefined);
+    // An edit is no question of the guard: it waits for its place.
+    assert.ok(denied(await call(c, edit(c, 'src/c.ts'))));
+  });
 
   test('waits until the session is alone, and nobody starts beside it meanwhile', async () => {
     const { a, b } = await pair();
     const command = 'git switch -c feat/side';
     const wide = bash(b, command, { tool_use_id: 'toolu_wide_1' });
-    const back = await call(b, wide);
+    const back = await call(b, wide, ALONE);
     assert.ok(denied(back));
     assert.match(
       reason(back),
@@ -408,7 +435,7 @@ describe('side by side: a command that needs the directory to itself', () => {
     await pause(AFTER_STICKY_MS);
     assert.ok(denied(await call(c, edit(c, 'src/c.ts'))));
     assert.deepEqual(atWork(), [b.pid]);
-    const ran = await call(b, wide);
+    const ran = await call(b, wide, ALONE);
     assert.equal(denied(ran), false);
     assert.equal(typeof ticketOf(b).data.wide.at, 'number');
     await pause(AFTER_STICKY_MS);
@@ -424,7 +451,7 @@ describe('side by side: a command that needs the directory to itself', () => {
 
   test('an install into the project waits as well, a file wait gives way to it', async () => {
     const { a, b } = await pair();
-    const install = start(b, bash(b, 'npm ci'), SLOW);
+    const install = start(b, bash(b, 'npm ci'), SLOW_ALONE);
     assert.ok(await until(() => queue.liveWaits(ticketOf(b)).some((wait) => wait.wide)));
     // The other session cannot end its turn while it waits for this one: it goes first.
     const passed = await call(a, edit(a, 'src/b.ts'));
@@ -437,9 +464,9 @@ describe('side by side: a command that needs the directory to itself', () => {
 
   test('two that want it at once: the later one is told to go on without', async () => {
     const { a, b } = await pair();
-    const first = start(a, bash(a, 'git pull'), SLOW);
+    const first = start(a, bash(a, 'git pull'), SLOW_ALONE);
     assert.ok(await until(() => queue.liveWaits(ticketOf(a)).some((wait) => wait.wide)));
-    const second = await call(b, bash(b, 'git stash'), SLOW);
+    const second = await call(b, bash(b, 'git stash'), SLOW_ALONE);
     assert.ok(denied(second));
     assert.match(
       reason(second),

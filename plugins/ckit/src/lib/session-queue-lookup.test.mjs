@@ -35,11 +35,17 @@ describe('shellLooks', () => {
     'ckit queue',
     'ckit queue status --json',
     'ckit queue release',
+    'ckit verify --help',
+    'ckit guard status 2>&1 | head -3',
     'ckit cache clean --older 3',
     'node /opt/plugins/ckit/bin/ckit queue status',
     '(ckit queue 2>&1 || node "/opt/plugins/ckit/bin/ckit" queue 2>&1) | head -20; echo ---; git status --short',
     'ls > /dev/null',
     `git diff > ${outsideFile}`,
+    'git apply --cached fix.patch',
+    'git restore --staged src/a.ts',
+    'git reset -q -- src/a.ts',
+    'git rm --cached src/a.ts',
   ];
   for (const command of LOOKS)
     test(`looks: ${command.replace(base, '<tmp>')}`, () => assert.equal(shellLooks(command), true));
@@ -59,6 +65,9 @@ describe('shellLooks', () => {
     'git checkout -- src/a.ts',
     'git pull --rebase',
     'git reset --hard HEAD~1',
+    'git reset HEAD~1',
+    'git apply fix.patch',
+    'git rm src/a.ts',
     'git status && npm test',
     'ckit verify',
     'ckit guard run --label tests -- npm test',
@@ -76,6 +85,7 @@ describe('powershellLooks', () => {
     assert.equal(powershellLooks('git status', { cwd: root }), true);
     assert.equal(powershellLooks('git commit -m x -- a.ts', { cwd: root }), true);
     assert.equal(powershellLooks('Set-Content -Path src/a.ts -Value x', { cwd: root }), false);
+    assert.equal(powershellLooks('git apply --cached fix.patch', { cwd: root }), true);
     assert.equal(powershellLooks('git stash', { cwd: root }), false);
     assert.equal(powershellLooks('git checkout -- src/a.ts', { cwd: root }), false);
   });
@@ -104,6 +114,19 @@ describe('looksOnly', () => {
     assert.equal(looksOnly('Bash', { command: 'npm run build' }), false);
     assert.equal(looksOnly('PowerShell', { command: 'git stash' }, { cwd: root }), false);
     assert.equal(looksOnly('Read', { file_path: 'src/a.ts' }), true);
+  });
+
+  test('a shell line that works in another clone throughout never waits', () => {
+    const other = path.join(base, 'other');
+    fs.mkdirSync(path.join(other, 'src'), { recursive: true });
+    const line = (command) => looksOnly('Bash', { command }, { cwd: root });
+    assert.equal(line(`cd ${other} && npm test`), true);
+    assert.equal(line(`cd ${other}; git add -A; git checkout main; npm install`), true);
+    assert.equal(line('npm test'), false);
+    assert.equal(line(`cd ${other} && npm test; cd ${root} && npm test`), false);
+    assert.equal(line(`cd ${other} && cp src/a.ts ${root}/src/a.ts`), false);
+    // A shell that stands in the other clone already.
+    assert.equal(looksOnly('Bash', { command: 'npm test' }, { cwd: other }), true);
     assert.equal(looksOnly('Grep', { pattern: 'x' }), true);
   });
 });

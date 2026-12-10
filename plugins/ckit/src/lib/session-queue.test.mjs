@@ -344,6 +344,14 @@ describe('turnOf', () => {
     assert.equal(turn(), 'open');
   });
 
+  test('a turn that left a command in the background is over as well', async () => {
+    const a = await head(ID('a'));
+    setStatus(a, 'shell');
+    assert.equal(turn(), 'over');
+    setStatus(a, 'shell', Date.now() - 60_000);
+    assert.equal(turn(), 'open');
+  });
+
   test('without a status file the mark of the Stop hook counts once the ticket has rested', async () => {
     const a = await head(ID('a'), { status: null });
     assert.equal(turn({ watchedMs: 60_000, watchMs: 100 }), 'open');
@@ -372,6 +380,45 @@ describe('turnOf', () => {
     const ticket = queue.readQueue()[0];
     const old = Date.now() - os.uptime() * 1000 - 120_000;
     assert.equal(queue.ownerAlive({ ...ticket, mtimeMs: old }), false);
+    assert.equal(queue.surelyGone({ ...ticket, mtimeMs: old }), true);
+  });
+
+  test('the ticket of a process that answers no more is cleared, the others stay', async () => {
+    const a = await head(ID('a'));
+    const b = await head(ID('b'));
+    await ended(a);
+    const tickets = queue.readQueue();
+    assert.deepEqual(tickets.map(queue.surelyGone), [true, false]);
+    assert.deepEqual(
+      queue.clearGone(tickets).map((ticket) => ticket.data.pid),
+      [b.pid],
+    );
+    assert.deepEqual(
+      queue.readQueue().map((ticket) => ticket.data.pid),
+      [b.pid],
+    );
+    const rest = queue.readQueue();
+    assert.equal(queue.clearGone(rest), rest);
+  });
+
+  test('another process under the pid of a ticket is not gone for certain', async () => {
+    await head(ID('a'));
+    const [ticket] = queue.readQueue();
+    const ticks = /^\d+$/.test(String(ticket.data.born));
+    const born = ticks ? '1' : 'Thu Jan 1 00:00:00 1970';
+    const reused = { ...ticket, data: { ...ticket.data, born } };
+    assert.deepEqual([queue.surelyGone(reused), queue.ownerAlive(reused)], [false, false]);
+    assert.deepEqual(queue.clearGone([reused]), [reused]);
+    assert.equal(queue.readQueue().length, 1);
+  });
+
+  test('a ticket that changed since it was read stays in the queue', async () => {
+    const a = await head(ID('a'));
+    const [seen] = queue.readQueue();
+    await ended(a);
+    queue.inGate(() => queue.rewrite(seen, { ...seen.data, mode: 'acceptEdits' }));
+    assert.deepEqual(queue.clearGone([seen]), []);
+    assert.equal(queue.readQueue().length, 1);
   });
 });
 
@@ -407,6 +454,14 @@ describe('judgeHead', () => {
     queue.enter(a, { mode: 'auto' });
     await ended(a);
     assert.equal(queue.judgeHead(queue.readQueue()[0], pushed).go, true);
+  });
+
+  test('a session that changed nothing and left a command in the background goes', async () => {
+    const a = await session(ID('a'));
+    queue.enter(a, { mode: 'auto' });
+    setStatus(a, 'shell');
+    const verdict = queue.judgeHead(queue.readQueue()[0], pushed);
+    assert.deepEqual([verdict.go, verdict.turn.state], [true, 'over']);
   });
 
   test('under "turn" the end of the turn is enough', async () => {
@@ -618,6 +673,13 @@ describe('describing the queue', () => {
     assert.match(queue.whyHeld({ turn: { state: 'gone' } }), /process is gone/);
   });
 
+  test('whyHeld reads a resting status older than the last work as a turn that starts', () => {
+    const open = (status) => queue.whyHeld({ turn: { state: 'open', status: { status } } });
+    assert.equal(open('idle'), 'is starting a turn');
+    assert.equal(open('shell'), 'is starting a turn');
+    assert.equal(open('compacting'), 'is at work (compacting)');
+  });
+
   test('listed cuts a long list and says how much is left', () => {
     assert.equal(queue.listed(['a', 'b']), 'a, b');
     assert.equal(queue.listed(['a', 'b', 'c'], 2), 'a, b and 1 more');
@@ -631,10 +693,12 @@ describe('side by side', () => {
   const note = (owner, data) =>
     queue.inGate(() => queue.rewrite(ticketOf(owner), { ...ticketOf(owner).data, ...data }));
 
-  test('`sideBySide` 2 gives two places, anything else one', () => {
+  test('`sideBySide` gives one to four places, anything else one', () => {
     assert.equal(queue.queueSettings({}, {}).lanes, 1);
-    assert.equal(queue.queueSettings({ sideBySide: 2 }, {}).lanes, 2);
-    assert.equal(queue.queueSettings({ sideBySide: 3 }, {}).lanes, 1);
+    for (const places of [1, 2, 3, 4])
+      assert.equal(queue.queueSettings({ sideBySide: places }, {}).lanes, places);
+    for (const other of [0, 5, 2.5, -1, null, 'many'])
+      assert.equal(queue.queueSettings({ sideBySide: other }, {}).lanes, 1);
   });
 
   test('the first two sessions work at once, the third is behind them', async () => {
@@ -738,6 +802,15 @@ describe('side by side', () => {
     note(a, { wide: { at: Date.now() - 1000 } });
     assert.equal(queue.holds(enter(b)), false);
     queue.mark(a, { closed: Date.now() }, { keepTime: true });
+    assert.equal(queue.holds(enter(b)), true);
+  });
+
+  test('a turn that ends with a command in the background ends the command that ran alone', async () => {
+    const [a, b] = [await session(ID('a')), await session(ID('b'))];
+    enter(a);
+    note(a, { wide: { at: Date.now() } });
+    assert.equal(queue.holds(enter(b)), false);
+    setStatus(a, 'shell', Date.now() + 1000);
     assert.equal(queue.holds(enter(b)), true);
   });
 

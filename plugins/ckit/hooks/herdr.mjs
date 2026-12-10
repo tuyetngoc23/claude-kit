@@ -57,6 +57,8 @@ async function handle(herdr, input) {
   if (event === 'SessionStart' || event === 'UserPromptSubmit') {
     clear('ask');
     clear('bg');
+    // The session queue sets this one; a waiting call the user stopped could not take it off.
+    clear('queue');
   } else if (event === 'PreToolUse') {
     if (!(tool in WAITS)) return;
     label('ask', waiting, ['blocked']);

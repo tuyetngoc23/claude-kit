@@ -11,6 +11,8 @@ fs.mkdirSync(path.join(root, 'src'), { recursive: true });
 fs.mkdirSync(path.join(root, 'trees', 'fix'), { recursive: true });
 // A worktree below the root is a checkout of its own.
 fs.writeFileSync(path.join(root, 'trees', 'fix', '.git'), 'gitdir: elsewhere\n');
+const other = path.join(base, 'other');
+fs.mkdirSync(path.join(other, 'src'), { recursive: true });
 
 // ckit reads its root and its state directory once, when its modules load.
 process.env.CLAUDE_KIT_ROOT = root;
@@ -34,7 +36,15 @@ describe('classify: shell lines', () => {
       'git stash list',
       'git restore --staged -- src/a.ts',
       'git restore -S src/a.ts',
+      'git apply --cached fix.patch',
+      'git reset -q -- src/a.ts',
+      'git reset HEAD src/a.ts',
+      'git reset',
+      'git rm --cached src/a.ts',
       'ckit queue release',
+      'ckit --help',
+      'ckit verify --help | head -40',
+      'ckit guard status',
       'ckit stage src/a.ts',
       'ckit draft take src/a.ts',
       'ckit draft status',
@@ -69,6 +79,11 @@ describe('classify: shell lines', () => {
       'git merge origin/main',
       'git rebase main',
       'git reset --hard',
+      'git reset --soft HEAD~1',
+      'git reset main',
+      'git apply fix.patch',
+      'git apply --cached --index fix.patch',
+      'git rm src/a.ts',
       'git stash',
       'git restore src/a.ts',
       'git restore --staged --worktree src/a.ts',
@@ -83,13 +98,22 @@ describe('classify: shell lines', () => {
     assert.deepEqual(bash('git pull'), { kind: 'wide', claims: [], watch: false });
   });
 
-  test('a git command aimed at another clone or worktree changes nothing here', () => {
+  test('a line that works in another clone or worktree throughout only looks from here', () => {
     const lines = [
-      `git -C ${path.join(base, 'other')} switch -c feat/x`,
+      `git -C ${other} switch -c feat/x`,
       'git -C ../other pull',
       'cd trees/fix && git rebase main',
+      `cd ${other} && npm test`,
+      `cd ${other} && git checkout main && npm install`,
+      `V=${other}; cd "$V"; git add -A; git reset --hard; echo done > src/out.txt`,
     ];
-    assert.deepEqual(kinds(lines), all(lines, 'other'));
+    assert.deepEqual(kinds(lines), all(lines, 'look'));
+    assert.deepEqual(bash(`cd ${other} && npm test`), { kind: 'look', claims: [], watch: false });
+    // What it writes or runs here is sorted as before.
+    assert.deepEqual(bash(`cd ${other} && cp src/a.ts ${root}/src/a.ts`).claims, ['src/a.ts']);
+    assert.equal(bash(`cd ${other} && npm test; cd ${root} && npm test`).kind, 'other');
+    assert.equal(bash(`cd ${other} && git -C ${root} pull`).kind, 'wide');
+    assert.equal(bash(`cd ${other} && ckit verify`).kind, 'other');
     // A directory ckit cannot read counts as this one.
     assert.equal(bash('git -C "$DIR" pull').kind, 'wide');
     assert.equal(bash('cd "$DIR" && git pull').kind, 'wide');

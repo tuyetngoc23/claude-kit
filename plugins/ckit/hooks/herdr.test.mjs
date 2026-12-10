@@ -190,7 +190,8 @@ describe('herdr label hook', () => {
       fs.writeFileSync(log, '');
       const before = Date.now();
       silent(run({ hook_event_name: event }));
-      assert.deepEqual(labels(), ['ask --clear-state-labels', 'bg --clear-state-labels'], event);
+      const cleared = ['ask', 'bg', 'queue'].map((source) => `${source} --clear-state-labels`);
+      assert.deepEqual(labels(), cleared, event);
       for (const [, seq] of reports()) assert.ok(seq >= before && seq <= Date.now(), `${seq}`);
     }
   });

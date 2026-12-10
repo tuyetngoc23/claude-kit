@@ -4,6 +4,22 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+### Changed
+
+- `sessionQueue.sideBySide` takes 1 to 4; it was 1 or 2, and 2 stays the default. With three or four sessions at work, a call that changes files waits for every open turn that holds one of them and names them all, a newcomer is announced to the others in one line, and `ckit queue` says whom each call waits for. Sessions that wait for files of each other in a ring no longer wait forever: the one that came first goes on. A session that waits to be alone gives way to every call on its files, and of several that want to be alone only the oldest waits on.
+- A shell line that does all of its work outside the session's checkout takes no place in the queue and never waits: `cd <another clone or worktree> && …`, `git -C <that clone> …`, and a command that only writes to paths outside. Before, such a line needed a place in the directory the session was opened in, and a script of git commands in another clone counted as a command for the whole tree, which waits until the session is alone. A line that names a path of the session's checkout, or whose directory ckit cannot read, counts as before.
+- Git commands that change only the index never wait, like `git add`: `git apply --cached`, `git restore --staged`, `git reset` of paths and `git rm --cached`.
+- A command that the session guard asks the user about (a git write the message did not ask for, an install) is asked at once, no longer after the wait in the queue. The prompt names the sessions the command would have waited for, and with the user's yes it runs now, beside them. A headless run waits as before.
+- `ckit queue release <session>` takes the name of a session as `ckit queue` prints it, besides the start of its id and the number of its ticket, and it no longer takes out the session that asks while that one waits for a place.
+- A session that a user watches says whom it waits for. The first wait of a turn comes back after 20 seconds with the request to tell the user in one line who is in the way and why, and that `ckit queue release <session>` lets the session pass; the same call then waits as before. Headless runs and subagents wait in one piece. In a herdr pane with the profile applied, the label `⏳ queue · <session>` shows while a call waits. A session whose waiting call the user stopped is told at its next call what that call had waited for and that it has not run.
+- The messages of a wait and the git policy text say that a command which is held back or refused is not to be wrapped in a script: the user gets its exact line for `! <command>`.
+
+### Fixed
+
+- Session queue: a session whose turn was over kept its place for as long as a shell command it had started in the background ran, which could be hours. Claude Code reports that state as `shell`; it counts as a turn that is over now.
+- Session queue: the ticket of a session that had exited stayed in the queue, and was named to the others as at work, while fewer sessions than places were in it. It is removed at the next call of any session in the directory.
+- Session queue: a session that got its place late could be let in while another one ran a command that needs the directory to itself.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

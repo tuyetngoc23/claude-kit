@@ -127,6 +127,26 @@ describe('othersWork', () => {
     assert.deepEqual((await othersWork(B)).files, []);
     assert.deepEqual((await othersWork(null)).files, []);
   });
+
+  test('a file of two other sessions names both, and is open while one of them is in a turn', async () => {
+    const C = 'cccccccc-0000-4000-8000-000000000003';
+    change(B, 'src/b.ts', B_MORE);
+    manifest.recordChanges(C, ['src/b.ts']);
+    const both = { label: 'session bbbbbbbb and session cccccccc', open: false };
+    assert.deepEqual((await othersWork(A)).of('src/b.ts'), both);
+    // The second one is at work: this process stands in for it, with a status file.
+    const queue = await import('../lib/session-queue.mjs');
+    const { startTicks } = await import('../lib/scope.mjs');
+    const statusFile = path.join(base, 'status-c.json');
+    const status = { pid: process.pid, name: 'fix-c', status: 'busy' };
+    fs.writeFileSync(statusFile, JSON.stringify({ ...status, statusUpdatedAt: Date.now() }));
+    const owner = { pid: process.pid, born: startTicks(process.pid), statusFile, sessionId: C };
+    queue.enter(owner, { mode: 'auto', lanes: 4 });
+    assert.deepEqual((await othersWork(A)).of('src/b.ts'), {
+      label: 'session bbbbbbbb and fix-c (cccccccc)',
+      open: true,
+    });
+  });
 });
 
 describe('the cross-check of the type-check', { skip: !typed && 'no TypeScript here' }, () => {

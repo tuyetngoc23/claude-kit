@@ -178,6 +178,41 @@ describe('ckit queue release', () => {
     assert.equal(b.pid > 0, true);
   });
 
+  test('takes out the session it is given by its name, or by the label the status prints', async () => {
+    const named = (owner, name) =>
+      fs.writeFileSync(owner.statusFile, JSON.stringify({ pid: owner.pid, name, status: 'busy' }));
+    const a = await session(A, 'auto');
+    const b = await session(B, 'auto');
+    const c = await session('cccccccc-0000-0000-0000-000000000000', 'auto');
+    named(a, 'report-detail');
+    named(b, 'Report-List');
+    named(c, 'checkout');
+    const both = ckit(['release', 'report']);
+    assert.equal(both.code, 1);
+    assert.match(both.err, /"report" fits 2 sessions in the queue/);
+    assert.equal(ckit(['release', 'report-l']).code, 0);
+    assert.deepEqual(pids(), [a.pid, c.pid]);
+    const pasted = ckit(['release', 'checkout (cccccccc)']);
+    assert.match(pasted.out, /^checkout \(cccccccc\) is out of the queue/m);
+    assert.deepEqual(pids(), [a.pid]);
+    assert.equal(b.pid > 0, true);
+  });
+
+  test('does not take out its own session while that one waits for a place', async () => {
+    const a = await session(A, 'auto');
+    const b = await session(B, 'auto');
+    const own = ckit(['release', 'bbbb'], { CLAUDE_SESSION_ID: B });
+    assert.equal(own.code, 1);
+    assert.match(
+      own.err,
+      /fix \(bbbbbbbb\) is this session and waits for a place: .* take out a session at work: fix \(aaaaaaaa\)$/m,
+    );
+    assert.deepEqual(pids(), [a.pid, b.pid]);
+    // The session that holds the directory may take itself out.
+    assert.equal(ckit(['release', 'aaaa'], { CLAUDE_SESSION_ID: A }).code, 0);
+    assert.deepEqual(pids(), [b.pid]);
+  });
+
   test('fails when it finds no session, or more than one', async () => {
     const empty = ckit(['release']);
     assert.equal(empty.code, 1);
