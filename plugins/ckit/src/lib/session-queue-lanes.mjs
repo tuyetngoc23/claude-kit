@@ -1,5 +1,5 @@
-// Two sessions in one directory: a call that changes files waits while the other's open turn
-// holds one of them, a call that rewrites the whole tree until the other session has left.
+// Sessions side by side in one directory: a call that changes files waits while another open turn
+// holds one of them, a call that rewrites the whole tree until the other sessions have left.
 import fs from 'node:fs';
 import path from 'node:path';
 import { QUEUE_DIR } from './root.mjs';
@@ -39,10 +39,30 @@ export const overlaps = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWi
 export const blocks = (ticket, claims) =>
   (ticket.data.turn?.files ?? []).filter((file) => claims.some((claim) => overlaps(file, claim)));
 
-// True when `other` waits for `mine` in return, so neither turn could end. The one that waits to
-// be alone cannot move at all; between two that wait for files the older ticket goes first.
-export const yields = (other, mine) =>
-  liveWaits(other).some((wait) => wait.for === mine.seq && (wait.wide || mine.seq < other.seq));
+export const waitsAlone = (ticket) => liveWaits(ticket).some((wait) => wait.wide);
+const waitedFor = (ticket) => liveWaits(ticket).flatMap((wait) => [wait.for, ...(wait.also ?? [])]);
+// True when a hook of `ticket` waits for `mine` itself, not for one that waits for it in turn.
+export const waitsFor = (ticket, mine) =>
+  waitsAlone(ticket) || waitedFor(ticket).includes(mine.seq);
+
+// True when the turn of `other` cannot end before `mine` goes on, so `mine` passes its files. One
+// that waits to be alone cannot move at all; in a ring of waits for files the oldest goes first.
+export function yields(other, mine, queue = [other]) {
+  if (waitsAlone(other)) return true;
+  const seen = new Set();
+  const leadsBack = (ticket) => {
+    // An older ticket on the way goes first itself.
+    if (ticket.seq < mine.seq || seen.has(ticket.seq)) return false;
+    seen.add(ticket.seq);
+    return waitedFor(ticket).some((seq) => {
+      if (seq === mine.seq) return true;
+      const next = queue.find((entry) => entry.seq === seq);
+      // Whoever waits for one that waits to be alone passes it, so that wait holds up nobody.
+      return Boolean(next?.data.granted) && !waitsAlone(next) && leadsBack(next);
+    });
+  };
+  return leadsBack(other);
+}
 
 const others = (queue, mine) =>
   queue.filter((ticket) => ticket.data.granted && ticket.seq !== mine.seq);
@@ -90,7 +110,7 @@ export function tryPass(owner, want, judged = []) {
       // A turn counts as over only while its ticket is what was judged: its owner may be back.
       const same = seen.ticket.raw === other.raw && seen.ticket.mtimeMs === other.mtimeMs;
       if (!open && !same) return { again: true };
-      if (open && blocks(other, want.claims).length && !yields(other, mine))
+      if (open && blocks(other, want.claims).length && !yields(other, mine, queue))
         return { blocked: other };
     }
     return { mine: rewrite(mine, passed(mine, want)) };
@@ -119,22 +139,32 @@ function setNotes(owner, change) {
   });
 }
 
-// Writes on this process's ticket whom its hook waits for, so the other side can see a wait in
-// both directions, and from where the other's list of changed files counts.
-function noteWait(owner, held, want) {
+// Writes on this process's ticket whom its hook waits for, so the other sides can see a wait in
+// both directions, and from where their lists of changed files count. `inWay` is never empty.
+function noteWait(owner, inWay, want) {
+  const [held, ...rest] = inWay;
   setNotes(owner, (mine) => {
     const noted = mine.data.waits?.[process.pid];
-    const files = held.files ?? [];
-    if (noted?.for === held.ticket.seq && noted.files.join('\n') === files.join('\n')) return null;
+    const files = [...new Set(inWay.flatMap((entry) => entry.files ?? []))];
+    const also = rest.map((entry) => entry.ticket.seq);
+    const same = noted?.for === held.ticket.seq && String(noted.also ?? []) === String(also);
+    if (same && noted.files.join('\n') === files.join('\n')) return null;
     const wait = { for: held.ticket.seq, files, wide: Boolean(want.wide), at: Date.now() };
+    if (also.length) wait.also = also;
     const since = {};
-    for (const id of held.ticket.data.sessions) since[id] = manifestSize(id);
-    const label = labelOf(held.ticket, held.turn.status);
+    for (const { ticket } of inWay)
+      for (const id of ticket.data.sessions) since[id] = manifestSize(id);
+    const label = inWay.map(({ ticket, turn }) => labelOf(ticket, turn.status)).join(' and ');
     // The first wait for these files counts: the call comes back after every slice.
     const known = mine.data.blocked && settles(mine.data.blocked, want) ? mine.data.blocked : null;
     const blocked = known ?? { at: Date.now(), label, since, files, wide: wait.wide };
     return { ...mine.data, waits: { ...stillWaiting(mine), [process.pid]: wait }, blocked };
   });
+}
+
+// Takes the waits of hooks that are gone off the ticket, once the session was told of them.
+export function dropLeft(owner) {
+  setNotes(owner, (mine) => ({ ...mine.data, waits: stillWaiting(mine) }));
 }
 
 function endWait(owner) {
@@ -177,21 +207,23 @@ export async function waitToPass(owner, settings, want, { sleep = pause, ask } =
       inWay = judged.filter(
         (entry) => want.wide || (entry.turn.state === 'open' && entry.files.length),
       );
-      const mutual = inWay.filter((entry) => yields(entry.ticket, mine));
+      const mutual = inWay.filter((entry) => yields(entry.ticket, mine, queue));
       if (!inWay.length || (!want.wide && mutual.length === inWay.length)) {
         const note = mine.data.blocked;
         const blocked = note && settles(note, want) ? note : null;
         const result = tryPass(owner, want, judged);
+        // `ring`: that session waits for this one through others, not by a wait of its own.
+        const yielded = mutual[0] && { ...mutual[0], ring: !waitsFor(mutual[0].ticket, mine) };
         if (result.mine)
-          return out('pass', { mine: result.mine, yielded: mutual[0] ?? null, blocked });
+          return out('pass', { mine: result.mine, yielded: yielded ?? null, blocked });
         if (result.lost) return out('lost');
       } else {
-        [held] = inWay;
-        // Both want the directory to themselves and neither turn can end: the later one gives in.
-        const both = liveWaits(held.ticket).some((wait) => wait.for === mine.seq && wait.wide);
-        if (want.wide && both && mine.seq > held.ticket.seq) {
+        held = { ...inWay[0], others: inWay.slice(1) };
+        // Several want the directory to themselves and no turn can end: only the oldest waits on.
+        const older = inWay.find(({ ticket }) => ticket.seq < mine.seq && waitsAlone(ticket));
+        if (want.wide && older) {
           endWait(owner);
-          return out('stuck', { held });
+          return out('stuck', { held: older });
         }
       }
     } catch {
@@ -204,7 +236,7 @@ export async function waitToPass(owner, settings, want, { sleep = pause, ask } =
       return out(outcome ?? 'orphan', { held });
     }
     // Only a hook that stays writes its wait: the other side reads it as "waits right now".
-    if (inWay.length) quietly(() => noteWait(owner, held, want));
+    if (inWay.length) quietly(() => noteWait(owner, inWay, want));
     await sleep(settings.pollMs);
     rounds++;
   }

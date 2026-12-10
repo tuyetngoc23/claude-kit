@@ -184,9 +184,9 @@ describe('two sessions that wait for each other', () => {
     assert.ok(lanes.tryPass(b, want(['src/a.ts']), [judged(a, 'open')]).mine);
   });
 
-  test('a wait for somebody else gives way to nobody', async () => {
+  test('a wait for a file of somebody else gives way to nobody', async () => {
     const { a, b } = await pair();
-    const wait = { for: 99, files: [], wide: true, at: Date.now() };
+    const wait = { for: 99, files: [], wide: false, at: Date.now() };
     const mine = ticketOf(a);
     queue.inGate(() => queue.rewrite(mine, { ...mine.data, waits: { [process.pid]: wait } }));
     assert.equal(lanes.yields(ticketOf(a), ticketOf(b)), false);

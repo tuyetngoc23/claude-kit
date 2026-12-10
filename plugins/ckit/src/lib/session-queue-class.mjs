@@ -6,38 +6,29 @@ import { evaluateCommand } from './policy.mjs';
 import { ROOT } from './root.mjs';
 import { nestedCheckout, ownPath } from './session-queue.mjs';
 import {
+  ckitReports,
   ckitWords,
-  GIT_PASSING,
   gitLooks,
-  gitWords,
+  gitPasses,
   outside,
   powershellLooks,
+  shellAway,
 } from './session-queue-lookup.mjs';
 import { readsOnly } from './timing.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 // An install of these kinds rewrites the packages of the project under every session.
 const PROJECT_INSTALLS = new Set(['project', 'no-save']);
-const WORKTREE_FLAG = /^(--worktree|-[a-zA-Z]*W[a-zA-Z]*)$/;
 const LOOK = Object.freeze({ kind: 'look', claims: [], watch: false });
 
 // `ckit stage` writes to the index only, and a draft is taken, shown and dropped outside the tree.
 function ckitLooks(words) {
   const [sub, action] = words.filter((word) => !word.startsWith('-'));
-  return sub === 'queue' || sub === 'stage' || (sub === 'draft' && action !== 'put');
+  return ckitReports(words) || sub === 'stage' || (sub === 'draft' && action !== 'put');
 }
 
-// Taking a file out of the index again changes no working file: it is how a stage is undone.
-const unstages = (sub, rest) =>
-  sub === 'restore' &&
-  rest.some((word) => word === '--staged' || /^-[a-zA-Z]*S/.test(word)) &&
-  !rest.some((word) => WORKTREE_FLAG.test(word));
-
 function also(program, args) {
-  if (program === 'git') {
-    const { sub, rest } = gitWords(args);
-    return gitLooks(args) || unstages(sub, rest);
-  }
+  if (program === 'git') return gitLooks(args);
   const words = ckitWords(program, args);
   return words ? ckitLooks(words) : false;
 }
@@ -72,10 +63,12 @@ export function classify(tool, input = {}, { cwd = ROOT, sessionId = null } = {}
     ? readsOnly(command, { also, outside: outside(ROOT) })
     : !drafts.length && powershellLooks(command, { cwd });
   if (looks) return LOOK;
+  // A line that works in another clone throughout needs no place in the queue of this one.
+  if (bash && shellAway(command, { cwd, also })) return LOOK;
   let wide = false;
   const gitRules = (call) => {
     const rest = call.args.map((word) => word.text);
-    wide ||= !GIT_PASSING.has(call.sub) && !unstages(call.sub, rest) && !elsewhere(call, cwd);
+    wide ||= !gitPasses(call.sub, rest) && !elsewhere(call, cwd);
     return { decision: 'allow' };
   };
   const options = { cwd, dialect: bash ? 'bash' : 'powershell', git: 'working-branches', gitRules };

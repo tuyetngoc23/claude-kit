@@ -249,6 +249,21 @@ describe('session queue: who takes a place', () => {
     assert.deepEqual(pids(), [a.pid]);
   });
 
+  test('a line the session guard asks the user about is asked at once', async () => {
+    const a = await holding();
+    const b = await claude(B);
+    const asked = told(await call(b, bash(b, 'git pull')));
+    assert.equal(asked.permissionDecision, 'ask');
+    assert.match(
+      asked.permissionDecisionReason,
+      /\nsession queue: this command would wait: [^\n]*\. With your yes it runs now, without that wait\.$/,
+    );
+    assert.deepEqual(pids(), [a.pid]);
+    // In a run that nobody watches there is nobody to answer: there it waits.
+    const alone = { env: { CLAUDE_CODE_SESSION_ATTENDED: '0' } };
+    assert.equal(told(await call(b, bash(b, 'git pull'), alone)).permissionDecision, 'deny');
+  });
+
   test('switched off, nobody waits', async () => {
     const a = await holding();
     const b = await claude(B);
@@ -422,6 +437,38 @@ describe('session queue: waiting', () => {
 });
 
 describe('session queue: what the sessions are told', () => {
+  const TELL = { CLAUDE_KIT_QUEUE_TELL_MS: '150', CLAUDE_KIT_QUEUE_WAIT_MS: '8000' };
+
+  test('where a user watches, the first wait of a turn is short and names who is ahead', async () => {
+    const a = await holding();
+    const b = await claude(B);
+    const first = told(await call(b, edit(b), { env: TELL }));
+    assert.equal(first.permissionDecision, 'deny');
+    assert.match(
+      first.permissionDecisionReason,
+      /^session queue: this call waits for its turn in this directory: fix-a \(aaaaaaaa\) is at work\. Tell the user so now in one line, in their language: whom this session waits for and why, and that `ckit queue release <session>` lets it pass/,
+    );
+    assert.equal(ticketOf(b).data.waitTold, 'prompt-1');
+    // A turn that ends instead of the call is sent back, and the call then waits a whole slice.
+    assert.equal((await call(b, stop(b))).out.decision, 'block');
+    await pause(AFTER_STICKY_MS);
+    const again = start(b, edit(b), { env: TELL });
+    await pause(600);
+    assert.ok(again.running());
+    setStatus(a, 'idle');
+    assert.equal(told(await again.done)?.permissionDecision, undefined);
+  });
+
+  test('a headless run and a subagent wait for a whole slice at once', async () => {
+    await holding();
+    const b = await claude(B);
+    const alone = { env: { ...TELL, CLAUDE_CODE_SESSION_ATTENDED: '0' } };
+    const headless = start(b, edit(b), alone);
+    const agent = start(b, edit(b, 'src/a.ts', { agent_id: 'agent-1' }), { env: TELL });
+    await pause(700);
+    assert.ok(headless.running() && agent.running());
+  });
+
   test('the session that others wait for hears it once in a turn', async () => {
     const a = await holding();
     const b = await claude(B);

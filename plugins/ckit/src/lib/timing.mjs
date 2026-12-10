@@ -31,7 +31,7 @@ const BEFORE = new Set(
   xargs`.split(/\s+/),
 );
 const VALUE_FLAGS = new Set(['-n', '-I', '-P', '-L', '-d', '-s', '-E', '-u', '-k']);
-const ASSIGNMENT = /^[A-Za-z_]\w*=/;
+const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
 const SED_IN_PLACE = /^(-[a-zA-Z]*i|--in-place)/;
 const FIND_WRITES = new Set(['-delete', '-fprint', '-fprint0', '-fprintf', '-fls']);
 const FIND_RUNS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
@@ -60,33 +60,43 @@ export function readsOnly(command, { also, outside } = {}) {
   } catch {
     return false;
   }
+  return commands.length > 0 && commands.every((cmd) => commandReads(cmd, { also, outside }));
+}
+
+// The same for one command of a line that is parsed already.
+export function commandReads(cmd, { also, outside } = {}) {
   const writes = (redirect) => writesFile(redirect) && !outside?.(redirect.target);
-  return (
-    commands.length > 0 &&
-    commands.every((cmd) => !cmd.redirects.some(writes) && reads(cmd.argv.map(textOf), also))
-  );
+  return !cmd.redirects.some(writes) && reads(cmd.argv.map(textOf), also);
 }
 
 const textOf = (word) => word.text;
 
 // `2>&1` and `> /dev/null` write no file.
-function writesFile({ op, target }) {
+export function writesFile({ op, target }) {
   if (!op.includes('>')) return false;
   return target.text !== '/dev/null' && !(op.endsWith('&') && /^(\d+|-)$/.test(target.text));
 }
 
-function reads(words, also) {
+// The program a command runs, behind its assignments and the words a command comes after.
+// `at` is where it stands among `words`; a command of assignments only has no program.
+export function commandHead(words) {
   let rest = words;
   for (;;) {
     while (rest.length && ASSIGNMENT.test(rest[0])) rest = rest.slice(1);
-    if (!rest.length) return true;
+    if (!rest.length) return { program: null, args: [], at: words.length };
     const program = programName(rest[0]);
-    if (!BEFORE.has(program)) return readerProgram(program, rest.slice(1), also);
+    if (!BEFORE.has(program))
+      return { program, args: rest.slice(1), at: words.length - rest.length };
     rest = rest.slice(1);
     while (rest.length && rest[0].startsWith('-'))
       rest = rest.slice(VALUE_FLAGS.has(rest[0]) ? 2 : 1);
     if (program === 'timeout') rest = rest.slice(1);
   }
+}
+
+function reads(words, also) {
+  const { program, args } = commandHead(words);
+  return program === null || readerProgram(program, args, also);
 }
 
 function readerProgram(program, args, also) {

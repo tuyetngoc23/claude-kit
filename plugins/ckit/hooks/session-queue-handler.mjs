@@ -69,6 +69,61 @@ export function gaveUp(input, mine, head, { atOnce = true, lanes = 1 } = {}) {
   return !input.stop_hook_active || denied.at > lastStop(mine.data, atOnce);
 }
 
+// How long the first wait of a turn lasts where a user watches, so that the session can say
+// whom it waits for before it waits long. Null where the call waits for a whole slice at once.
+export function tellFirstMs(input, mine, { env, settings }) {
+  if (env.CLAUDE_CODE_SESSION_ATTENDED === '0' || input.agent_id) return null;
+  if (!(settings.tellMs < settings.sliceMs)) return null;
+  return mine?.data.waitTold === (input.prompt_id ?? 'turn') ? null : settings.tellMs;
+}
+
+const ID_TAIL = / \([0-9a-f]{8}\)$/;
+const answers = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+};
+
+// While a call waits long, the herdr pane of its session says for whom. `ahead` are the tickets
+// in the way; the mark on the ticket lets a later call take off the label of a hook that was stopped.
+export async function withLabel({ env, queue, owner }, ahead, wait) {
+  const tickets = ahead.filter(Boolean);
+  if (env.HERDR_ENV !== '1' || !tickets.length) return wait();
+  const { paneLabel, showsLabels } = await import('../src/lib/session-queue-pane.mjs');
+  if (!(await showsLabels(env))) return wait();
+  const names = tickets.map((ticket) => queue.labelOf(ticket).replace(ID_TAIL, ''));
+  // The mark goes first: a hook stopped right after the label would leave one nobody takes off.
+  markPane(queue, owner, { pid: process.pid });
+  await paneLabel(names, env);
+  try {
+    return await wait();
+  } finally {
+    await paneLabel([], env);
+    markPane(queue, owner, null);
+  }
+}
+
+// A label is decoration: a ticket that cannot be written right now does not stop the call.
+function markPane(queue, owner, pane) {
+  try {
+    queue.mark(owner, { pane }, { keepTime: true });
+  } catch {
+    // The next call of the session takes the label off, or the user's next message does.
+  }
+}
+
+// Takes off the label that a hook of this session left behind when it was stopped while it waited.
+export async function dropLabel({ env, queue, owner }, mine) {
+  const pid = mine?.data.pane?.pid;
+  if (!pid || answers(pid) || env.HERDR_ENV !== '1') return;
+  const { paneLabel } = await import('../src/lib/session-queue-pane.mjs');
+  await paneLabel([], env);
+  markPane(queue, owner, null);
+}
+
 // The stop before this one. Who asks later than the queue itself finds this stop marked
 // already: a mark that young is skipped.
 const lastStop = ({ closed = 0, closedBefore = 0 }, atOnce) =>
@@ -91,9 +146,10 @@ async function before(input, ctx) {
   if (!EDIT_TOOLS.has(tool) && !SHELL_TOOLS.has(tool)) return;
   const mode = input.permission_mode;
   const takes = queue.takesPart(mode, settings, env);
-  const tickets = queue.readQueue();
+  const tickets = queue.clearGone(queue.readQueue());
   const mine = tickets.find((ticket) => queue.isMine(ticket, owner));
   if (!mine && !takes) return;
+  await dropLabel(ctx, mine);
   if (mine && mine.seq === tickets[0].seq) {
     const state = queue.enter(owner, { mode, create: false });
     if (queue.holds(state)) return holding(input, ctx, state, null);
@@ -158,13 +214,19 @@ async function waiting(input, ctx, state, held) {
     queue.leave(owner);
     return;
   }
-  if (SHELL_TOOLS.has(input.tool_name)) {
-    const judged = await judge(input, owner.sessionId).catch(() => null);
-    // What the session guard refuses anyway is not worth a wait, nor a place in the queue.
-    if (judged?.verdict.decision === 'deny') {
-      if (state.created) queue.leave(owner);
-      return;
+  // What the session guard refuses anyway is not worth a wait, nor a place in the queue; what
+  // it asks the user is asked now, and runs with their yes.
+  const says = await guardSays(input, ctx);
+  if (says) {
+    if (state.created) queue.leave(owner);
+    if (says.ask) {
+      const who = held
+        ? `${queue.labelOf(held.head, held.turn.status)} ${queue.whyHeld(held)}`
+        : 'another session holds this directory';
+      const { askNow } = await import('./session-queue-text.mjs');
+      tell({ permissionDecision: 'ask', permissionDecisionReason: askNow(says.ask, who) });
     }
+    return;
   }
   // Calls of one message come one after the other: the ones behind a call that was sent back
   // go back at once, or the model would hear of the first only after a wait for each.
@@ -172,12 +234,26 @@ async function waiting(input, ctx, state, held) {
   const denied = state.mine.data.denied;
   if (denied && started - denied.at < settings.stickyMs)
     return deny(denyText(queue, held, settings));
-  const waited = await queue.waitForTurn(owner, settings, { mode: input.permission_mode });
+  const first = tellFirstMs(input, state.mine, ctx);
+  const slice = first ? { ...settings, sliceMs: first } : settings;
+  const waited = await withLabel(ctx, head ? [head] : [], () =>
+    queue.waitForTurn(owner, slice, { mode: input.permission_mode }),
+  );
   if (waited.outcome === 'granted') return holding(input, ctx, waited.state, waited);
   // Nobody is left to hear the answer of a hook whose Claude process has ended.
   if (waited.outcome === 'orphan') return;
-  queue.mark(owner, { denied: { at: Date.now(), prompt: input.prompt_id ?? null } });
-  deny(denyText(queue, waited.held ?? held, settings));
+  const note = { denied: { at: Date.now(), prompt: input.prompt_id ?? null } };
+  if (!first) {
+    queue.mark(owner, note);
+    return deny(denyText(queue, waited.held ?? held, settings));
+  }
+  queue.mark(owner, { ...note, waitTold: input.prompt_id ?? 'turn' });
+  const ahead = waited.held ?? held;
+  const who = ahead
+    ? `${queue.labelOf(ahead.head, ahead.turn.status)} ${queue.whyHeld(ahead)}`
+    : 'another session holds it';
+  const { tellFirst } = await import('./session-queue-text.mjs');
+  deny(tellFirst('for its turn in this directory', who, settings.sliceMs));
 }
 
 const deny = (reason) => tell({ permissionDecision: 'deny', permissionDecisionReason: reason });
@@ -206,6 +282,17 @@ function grantText(queue, data) {
     ? `Files changed in the meantime: ${queue.listed(files, 20)}. Read`
     : 'The working tree may have changed in the meantime: read';
   return `session queue: this session waited ${span(Date.now() - data.at)} for ${data.ahead.join(', ')} and now holds this directory. ${changed} a file again before you edit it, because what you read before the wait may be out of date.`;
+}
+
+// What the session guard says to a shell call that would wait: `deny`, or `ask` with its
+// reason where somebody answers. Nobody answers in a headless run: there the call waits.
+export async function guardSays(input, { env, owner }) {
+  if (!SHELL_TOOLS.has(input.tool_name)) return null;
+  const judged = await judge(input, owner.sessionId).catch(() => null);
+  const verdict = judged?.verdict;
+  if (verdict?.decision === 'deny') return { deny: true };
+  const attended = env.CLAUDE_CODE_SESSION_ATTENDED !== '0';
+  return verdict?.decision === 'ask' && attended ? { ask: verdict.reason } : null;
 }
 
 export async function judge(input, sessionId) {
