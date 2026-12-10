@@ -666,7 +666,7 @@ describe('describing the queue', () => {
     );
     assert.equal(
       over({ state: 'pending', kind: 'unpushed', files: ['a.ts'] }),
-      'is done, but 1 file it committed is not on a remote yet: a.ts',
+      'is done, but 1 file it changed is in a commit that no remote has yet: a.ts',
     );
     assert.match(over({ state: 'unknown' }), /git has not said yet/);
     assert.match(over(undefined), /lets it go/);

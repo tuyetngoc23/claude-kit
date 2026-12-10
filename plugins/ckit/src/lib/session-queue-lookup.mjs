@@ -67,7 +67,7 @@ export function gitLooks(args) {
   return gitPasses(sub, rest) || gitVerdict(sub, rest) !== 'deny';
 }
 
-function also(program, args) {
+export function also(program, args) {
   if (program === 'git') return gitLooks(args);
   const words = ckitWords(program, args);
   return words ? ckitReports(words) : false;

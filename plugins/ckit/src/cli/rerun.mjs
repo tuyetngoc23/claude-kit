@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../lib/config.mjs';
+import { ROOT } from '../lib/root.mjs';
 
 // Null when the command already runs in a scope, the guard is off or it could not start; the
 // caller then carries on unguarded.
@@ -28,7 +29,8 @@ export function rerunUnderGuard(
       command,
       ...argv,
     ],
-    { stdio: 'inherit' },
+    // The run inside the scope works on the root this one chose, wherever it would look itself.
+    { stdio: 'inherit', env: { ...process.env, CLAUDE_KIT_ROOT: ROOT } },
   );
   if (run.error) return null;
   return run.status ?? 1;

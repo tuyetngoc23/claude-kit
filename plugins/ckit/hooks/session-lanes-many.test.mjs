@@ -424,6 +424,25 @@ describe('four places: a wait where a user watches', () => {
     await pause(600);
     assert.ok(again.running() && other.running());
   });
+
+  test('where nobody ahead is at work the session says so at once, without a first wait', async () => {
+    for (const session of await team('abcd')) {
+      change(session);
+      setStatus(session, 'idle');
+    }
+    const e = await claude('e');
+    // A first wait would take five seconds here, and bring no place.
+    const long = { env: { CLAUDE_KIT_QUEUE_TELL_MS: '5000', CLAUDE_KIT_QUEUE_WAIT_MS: '8000' } };
+    const began = Date.now();
+    const first = await call(e, edit(e), long);
+    assert.ok(Date.now() - began < 3000);
+    assert.ok(denied(first));
+    assert.match(
+      reason(first),
+      /^session queue: this call waits for a place in this directory: fix-a \(aaaaaaaa\) is done, but 1 file it changed is not committed: src\/a\.ts; .*Tell the user so now/,
+    );
+    assert.equal(ticketOf(e).data.waitTold, 'prompt-1');
+  });
 });
 
 describe('four places: the herdr pane of a session that waits', () => {

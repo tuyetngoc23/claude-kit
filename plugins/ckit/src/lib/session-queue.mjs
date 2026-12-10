@@ -115,10 +115,10 @@ function readTicket(file, seq) {
   }
 }
 
-function numbered() {
+function numbered(dir = TICKETS_DIR) {
   try {
     return fs
-      .readdirSync(TICKETS_DIR)
+      .readdirSync(dir)
       .map((name) => ({ name, seq: Number(TICKET.exec(name)?.[1]) }))
       .filter((entry) => entry.seq > 0);
   } catch {
@@ -126,10 +126,11 @@ function numbered() {
   }
 }
 
-// Every ticket that can be read, the holder of the directory first. Needs no gate.
-export function readQueue() {
-  return numbered()
-    .map(({ name, seq }) => readTicket(path.join(TICKETS_DIR, name), seq))
+// Every ticket that can be read, the holder of the directory first. Needs no gate. `dir` is the
+// folder of another directory's tickets, which are only read from here.
+export function readQueue(dir = TICKETS_DIR) {
+  return numbered(dir)
+    .map(({ name, seq }) => readTicket(path.join(dir, name), seq))
     .filter(Boolean)
     .sort((a, b) => a.seq - b.seq);
 }
@@ -609,7 +610,7 @@ export function whyHeld({ turn, pending, alone = false }) {
   if (pending?.state === 'pending') {
     const what =
       pending.kind === 'unpushed'
-        ? `${count(pending.files.length, 'file')} it committed ${pending.files.length === 1 ? 'is' : 'are'} not on a remote yet`
+        ? `${count(pending.files.length, 'file')} it changed ${pending.files.length === 1 ? 'is' : 'are'} in a commit that no remote has yet`
         : `${count(pending.files.length, 'file')} it changed ${pending.files.length === 1 ? 'is' : 'are'} not committed`;
     return `is done, but ${what}: ${listed(pending.files)}`;
   }

@@ -110,6 +110,31 @@ describe('foreignServer on real checkouts', { skip: blind }, () => {
     assert.equal(foreignServer(command, { cwd: mine }), null);
   });
 
+  test('with the clones looked after, a line is at home in the checkout it stands in', async () => {
+    const third = checkout('v3', origin);
+    const [port, own, far] = [
+      await serveFrom(theirs),
+      await serveFrom(mine),
+      await serveFrom(third),
+    ];
+    const at = (command, follow = true) => foreignServer(command, { cwd: mine, follow });
+    const url = `http://localhost:${port}/`;
+    assert.equal(at(`cd ${theirs} && curl -s ${url}`), null);
+    assert.equal(at(`cd ../v2 && BASE_URL=${url} npx playwright test`), null);
+    assert.equal(at(`cd ${theirs}; curl -s http://127.0.0.1:${own}/`), null);
+    // Without the setting the line is judged from where the session started, as before.
+    assert.deepEqual(at(`cd ${theirs} && curl -s ${url}`, false), { port, dir: theirs });
+    // A line that stays where the session started, or goes back there, has no such server.
+    assert.deepEqual(at(`curl -s ${url}`), { port, dir: theirs });
+    assert.deepEqual(at(`cd ${theirs} && cd ${mine} && curl -s ${url}`), { port, dir: theirs });
+    // The server of a third clone is nobody's own: the refusal names where the line stands.
+    assert.deepEqual(at(`cd ${theirs} && curl -s http://localhost:${far}/`), {
+      port: far,
+      dir: third,
+      from: theirs,
+    });
+  });
+
   test('the hook refuses the command, unless the policy allows it', async () => {
     const port = await serveFrom(theirs);
     const allowed = path.join(base, 'allow.json');
@@ -143,5 +168,12 @@ describe('foreignServer on real checkouts', { skip: blind }, () => {
     assert.equal(run(`curl -s http://localhost:${port}/`, { CLAUDE_KIT_CONFIG: allowed }), '');
     assert.equal(run('curl -s https://example.com/'), '');
     assert.equal(run(`echo port ${port}`), '');
+    // With the clones looked after, the line may use the server of the clone it stands in.
+    const clones = path.join(base, 'clones.json');
+    fs.writeFileSync(clones, JSON.stringify({ policy: { otherCheckouts: 'clones' } }));
+    const followed = { CLAUDE_KIT_CONFIG: clones };
+    assert.equal(run(`cd ${theirs} && curl -s http://localhost:${port}/`, followed), '');
+    const still = JSON.parse(run(`curl -s http://localhost:${port}/`, followed)).hookSpecificOutput;
+    assert.match(still.permissionDecisionReason, /does not show the code of this directory\./);
   });
 });

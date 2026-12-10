@@ -24,9 +24,21 @@ import { evaluateCommand } from '../src/lib/policy.mjs';
 import { readPolicyText } from '../src/lib/policy-text.mjs';
 import { QUEUE_CHANGE } from '../src/lib/session-queue-call.mjs';
 import { STAGE_CHANGE } from '../src/lib/stage-call.mjs';
-import { ensureProjectState, IN_GIT, QUEUE_DIR, shellQuote } from '../src/lib/root.mjs';
+import {
+  AWAY,
+  claudePid,
+  dropShell,
+  ensureProjectState,
+  IN_GIT,
+  noteShell,
+  QUEUE_DIR,
+  readShell,
+  SHELLS_DIR,
+  shellQuote,
+} from '../src/lib/root.mjs';
 import { aliasLookup } from '../src/lib/shell-aliases.mjs';
 import { upgradeState } from '../src/lib/upgrade.mjs';
+import { emit } from './hook-output.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
@@ -36,6 +48,8 @@ const INLINE = 'PreSkillShellCommand';
 const BEFORE_SHELL = new Set(['PreToolUse', INLINE]);
 // The user's message opens a turn and a stop ends it: a git write runs unasked only in between.
 const TURN_EVENTS = new Set(['UserPromptSubmit', 'Stop', 'StopFailure']);
+// The events of a call, which may work in another clone of the repository than this directory.
+const CALL_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'PostToolUseFailure']);
 const INLINE_NOTE =
   'This is an inline command of a skill: it runs while the skill loads, where nobody can be asked. If the command is needed, run it with the Bash tool, which asks the user.';
 const GIT_WORD = /\bgit(\.exe)?\b/i;
@@ -44,9 +58,43 @@ const LOCAL_URL = /\b(localhost|127\.0\.0\.1|0\.0\.0\.0)\b|\[::1\]/;
 const MAX_SHARED = 200;
 
 export async function run(input) {
+  if (!AWAY && (await elsewhere(input))) return;
+  return here(input);
+}
+
+// With policy.otherCheckouts "clones" a call that works in another clone of the repository is
+// judged and recorded there as well. False where only this directory is concerned.
+async function elsewhere(input) {
+  const tool = input?.tool_name;
+  if (!CALL_EVENTS.has(input?.hook_event_name)) return false;
+  if (!EDIT_TOOLS.has(tool) && tool !== 'Bash') return false;
+  let places = [];
+  let dispatch = null;
+  try {
+    if (loadConfig().policy?.otherCheckouts !== 'clones') return false;
+    const across = await import('./checkout-dispatch.mjs');
+    places = across.guestsOf('guard', input);
+    // A watch the queue of a clone opened for this call is closed there, whatever the line
+    // names once the command has run.
+    if (tool === 'Bash' && input.hook_event_name !== 'PreToolUse') {
+      const { watchedElsewhere } = await import('../src/lib/session-queue-across.mjs');
+      places = [...new Set([...places, ...watchedElsewhere(input.tool_use_id)])];
+    }
+    dispatch = across.dispatch;
+  } catch {
+    return false;
+  }
+  if (!places.length) return false;
+  await dispatch('guard', input, { run: here }, { places });
+  return true;
+}
+
+async function here(input) {
   try {
     await handle(input);
   } catch (error) {
+    // The hook that asked for this clone decides what a verdict that failed means.
+    if (AWAY) throw error;
     const command = input?.tool_input?.command ?? '';
     const event = input?.hook_event_name;
     const shell = BEFORE_SHELL.has(event) && SHELL_TOOLS.has(input.tool_name);
@@ -113,8 +161,10 @@ async function handle({
 }) {
   const tracked = isSessionId(sessionId);
   const changes = EDIT_TOOLS.has(tool) || SHELL_TOOLS.has(tool);
+  // For another clone only a call is handled: the turn and the session belong to where it started.
+  if (AWAY && !(changes && CALL_EVENTS.has(event))) return;
   // Before any path is looked at: a plan is written outside the repository.
-  if (event === 'PreToolUse' && changes && tracked && !agentId)
+  if (event === 'PreToolUse' && changes && tracked && !agentId && !AWAY)
     await followTurn(sessionId, promptId, transcriptPath);
   if (event === 'SessionStart') {
     await sessionStart(tracked ? sessionId : null, source);
@@ -148,6 +198,7 @@ async function handle({
     };
     if (event === 'PreToolUse') {
       const asked = { ...options, mode, note: toolInput.description };
+      if (AWAY) return awayShell(command, options, asked, who);
       const result = await judgeShell(command, asked, who);
       if (tracked) result.writes.forEach((rel) => saveBaseline(sessionId, rel));
       if (tracked && !result.decision) await handOver(sessionId, result.writes);
@@ -165,13 +216,30 @@ async function handle({
       else if (tool === 'Bash') await refuseOtherCheckout(command, options.cwd, event);
     } else {
       // Only a command that ran gets here, so an install the user declined is never recorded.
-      settlePending(toolUseId);
+      if (!AWAY) settlePending(toolUseId);
       if (!tracked) return;
       const seen = await watched(toolUseId, sessionId);
       const rels = [...evaluateCommand(command, options).writes, ...(seen?.rels ?? [])];
       await record(sessionId, [...new Set(rels)], event, seen);
     }
   }
+}
+
+// A shell call judged for another clone it works in. Where the session started, the install rules
+// were applied and every consent was asked: what is left to refuse here is a git write.
+async function awayShell(command, options, asked, who) {
+  const result = await judgeShell(command, { ...asked, installs: 'allow' }, who);
+  const id = who.sessionId;
+  if (id) result.writes.forEach((rel) => saveBaseline(id, rel));
+  if (id && !result.decision) await handOver(id, result.writes);
+  if (!result.decision || options.git !== 'working-branches') return;
+  let gitWrite = false;
+  const gitRules = () => {
+    gitWrite = true;
+    return { decision: 'deny', reason: '' };
+  };
+  evaluateCommand(command, { ...options, gitRules });
+  if (gitWrite) decide(result.decision, result.reason);
 }
 
 // Notes whether the user's message asked for git, and forgets it when the turn is over. Nothing
@@ -273,10 +341,12 @@ async function record(sessionId, rels, event, seen = null) {
   } catch {
     lines.length = 1;
   }
+  // The queue's watch has more to note about a file once it is recorded.
+  await seen?.settle?.().catch(() => null);
   const additionalContext = lines.filter(Boolean).join('\n');
   if (!additionalContext) return;
   const hookSpecificOutput = { hookEventName: event, additionalContext };
-  process.stdout.write(JSON.stringify({ hookSpecificOutput }));
+  emit({ hookSpecificOutput });
 }
 
 // An extra check, loaded only for a command that names a local URL: when it fails, the git and
@@ -284,13 +354,18 @@ async function record(sessionId, rels, event, seen = null) {
 async function refuseOtherCheckout(command, cwd, event) {
   if (!LOCAL_URL.test(command)) return;
   try {
-    if (loadConfig().policy?.otherCheckoutPorts === 'allow') return;
+    const policy = loadConfig().policy;
+    if (policy?.otherCheckoutPorts === 'allow') return;
     const { foreignServer } = await import('../src/lib/checkouts.mjs');
-    const found = foreignServer(command, { cwd });
+    // With the clones looked after, a line may also use the server of the clone it stands in.
+    const found = foreignServer(command, { cwd, follow: policy?.otherCheckouts === 'clones' });
+    const [code, own] = found?.from
+      ? [found.from, `the own server of ${found.from}`]
+      : ['this directory', "this directory's own server"];
     if (found)
       decide(
         'deny',
-        `Blocked (other checkout): http://localhost:${found.port} is served from ${found.dir}, another checkout of this repository, so it does not show the code of this directory. Use this directory's own server: \`ckit serve ensure -- <dev command>\` starts or reuses it and prints its URL. (policy.otherCheckoutPorts "allow" in the ckit config lifts this.)`,
+        `Blocked (other checkout): http://localhost:${found.port} is served from ${found.dir}, another checkout of this repository, so it does not show the code of ${code}. Use ${own}: \`ckit serve ensure -- <dev command>\` starts or reuses it and prints its URL. (policy.otherCheckoutPorts "allow" in the ckit config lifts this.)`,
         event,
       );
   } catch {
@@ -301,7 +376,7 @@ async function refuseOtherCheckout(command, cwd, event) {
 async function sessionStart(sessionId, source) {
   ensureProjectState();
   pruneSessions();
-  exportEnv();
+  await exportEnv(source);
   // A new or resumed session has no request yet; after a compaction the turn simply goes on.
   if (sessionId && source !== 'compact') await markTurn('SessionStart', sessionId, { source });
   const lines = [`session-guard active (session ${sessionId ? sessionId.slice(0, 8) : 'unknown'})`];
@@ -312,11 +387,11 @@ async function sessionStart(sessionId, source) {
   if (installPolicy() === 'allow')
     lines.push('session-guard: installs are not checked (policy.installs)');
   const { notice } = upgradeState();
-  if (!notice) return process.stdout.write(`${lines.join('\n')}\n`);
+  if (!notice) return emit(`${lines.join('\n')}\n`);
   // Plain output reaches only Claude; after an update the user has to read the notice as well.
   const additionalContext = [...lines, notice].join('\n');
   const hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext };
-  process.stdout.write(JSON.stringify({ systemMessage: notice, hookSpecificOutput }));
+  emit({ systemMessage: notice, hookSpecificOutput });
 }
 
 // What Claude is told about git under "working-branches", ending with the names protected here.
@@ -337,21 +412,51 @@ async function gitNotice() {
   return [text, names].filter(Boolean);
 }
 
-// Puts `ckit` on the Bash tool's PATH and pins the root so Bash and hooks agree on the project.
-// ckit's tool folder goes last, so a temporary tool never shadows one the machine already has.
-function exportEnv() {
+// Puts `ckit` on the Bash tool's PATH and tells it the root, so Bash and hooks agree on the
+// project. ckit's tool folder goes last, so a temporary tool never shadows one of the machine.
+async function exportEnv(source) {
   const envFile = process.env.CLAUDE_ENV_FILE;
   if (!envFile) return;
   const bin = fileURLToPath(new URL('../bin', import.meta.url));
+  // A shell that follows knows where the session started, and drops a root it inherited.
+  const root = (await shellStyle(source))
+    ? ['unset CLAUDE_KIT_ROOT', `export CLAUDE_KIT_SESSION_ROOT=${shellQuote(ROOT)}`]
+    : [`export CLAUDE_KIT_ROOT=${shellQuote(ROOT)}`];
   const lines = [
     `export PATH=${shellQuote(bin)}:"$PATH":${shellQuote(TOOLBOX_BIN)}`,
-    `export CLAUDE_KIT_ROOT=${shellQuote(ROOT)}`,
+    ...root,
     'export GIT_OPTIONAL_LOCKS=0',
   ];
   fs.appendFileSync(envFile, `${lines.join('\n')}\n`);
 }
 
+// Whether the shell of this Claude process follows the checkout it stands in: what the setting
+// policy.otherCheckouts said when the process started holds after a clear or a compaction too.
+async function shellStyle(source) {
+  try {
+    const { isAlive, startTicks } = await import('../src/lib/scope.mjs');
+    const born = startTicks(claudePid());
+    const noted = readShell();
+    if (noted && source !== 'startup' && String(noted.born) === String(born))
+      return noted.follows === true;
+    const follows = loadConfig().policy?.otherCheckouts === 'clones';
+    if (!follows) {
+      if (noted) dropShell();
+      return false;
+    }
+    noteShell({ follows, born });
+    // The notes of processes that are gone go with it; one that cannot be removed stays.
+    for (const name of fs.readdirSync(SHELLS_DIR)) {
+      const pid = Number(path.basename(name, '.json'));
+      if (!isAlive(pid)) fs.rmSync(path.join(SHELLS_DIR, name), { force: true });
+    }
+    return true;
+  } catch {
+    return readShell()?.follows === true;
+  }
+}
+
 function decide(permissionDecision, permissionDecisionReason, hookEventName = 'PreToolUse') {
   const hookSpecificOutput = { hookEventName, permissionDecision, permissionDecisionReason };
-  process.stdout.write(JSON.stringify({ hookSpecificOutput }));
+  emit({ hookSpecificOutput });
 }

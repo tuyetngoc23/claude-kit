@@ -64,6 +64,29 @@ describe('root', () => {
     );
   });
 
+  test('the session started at the root unless the context is the one of another clone', () => {
+    assert.equal(root.AWAY, false);
+    assert.equal(root.SESSION_ROOT, root.ROOT);
+    assert.equal(root.OWN_SESSIONS_DIR, root.SESSIONS_DIR);
+    const names = ['ROOT', 'SESSION_ROOT', 'AWAY', 'SESSIONS_DIR', 'OWN_SESSIONS_DIR'];
+    const url = new URL('./root.mjs', import.meta.url).href;
+    const code = `const root = await import(${JSON.stringify(url)});
+      console.log(JSON.stringify(${JSON.stringify(names)}.map((name) => root[name])));`;
+    const env = { ...process.env, CLAUDE_KIT_ROOT: repo, CLAUDE_KIT_AWAY_FROM: plain };
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+      encoding: 'utf8',
+      env,
+    });
+    const state = path.join(base, 'state', 'projects');
+    assert.deepEqual(JSON.parse(run.stdout), [
+      root.canonical(repo),
+      root.ROOT,
+      true,
+      path.join(state, root.projectHash(repo), 'sessions'),
+      root.SESSIONS_DIR,
+    ]);
+  });
+
   test('package directories resolve to the nearest package.json, else the root', () => {
     const pkg = path.join(root.ROOT, 'pkg');
     assert.equal(root.packageDirOf(path.join(pkg, 'src', 'deep')), pkg);
@@ -89,5 +112,92 @@ describe('root', () => {
     );
     assert.equal(root.sessionIdFromEnv({}), null);
     assert.equal(root.shellQuote("a'b"), "'a'\\''b'");
+  });
+});
+
+describe('the root in the shell of a session that follows the checkout it stands in', () => {
+  const other = path.join(base, 'other');
+  const outside = path.join(base, 'scratch');
+  fs.mkdirSync(path.join(other, 'sub'), { recursive: true });
+  fs.mkdirSync(outside);
+  spawnSync('git', ['init', '-q', other]);
+  const shell = { CLAUDE_KIT_SESSION_ROOT: repo };
+  const inOther = path.join(other, 'sub');
+
+  test('where ckit works, by what the environment holds and where the shell stands', () => {
+    const cases = [
+      ['a root on the command line wins', { ...shell, CLAUDE_KIT_ROOT: plain }, inOther, plain],
+      ['where the session started', shell, repo, repo],
+      ['below where the session started', shell, path.join(repo, 'sub'), repo],
+      ['in another checkout', shell, inOther, other],
+      ['outside every checkout', shell, outside, repo],
+      ['a hook has the project directory', { ...shell, CLAUDE_PROJECT_DIR: repo }, inOther, repo],
+      ['a shell with a pinned root', { CLAUDE_KIT_ROOT: repo }, inOther, repo],
+      ['no session', {}, inOther, other],
+    ];
+    for (const [name, env, cwd, want] of cases)
+      assert.equal(root.resolveRoot({ cwd, env }), root.canonical(want), name);
+  });
+
+  test('git is asked only about a folder outside where the session started', () => {
+    const asked = [];
+    const top = (dir) => {
+      asked.push(dir);
+      return dir === inOther ? other : null;
+    };
+    assert.equal(root.rootInShell(repo, repo, top), repo);
+    assert.equal(root.rootInShell(repo, path.join(repo, 'sub'), top), repo);
+    assert.equal(root.rootInShell(repo, inOther, top), other);
+    assert.equal(root.rootInShell(repo, outside, top), repo);
+    assert.deepEqual(asked, [inOther, outside]);
+  });
+
+  test('what belongs to the session stays with the directory it started in', () => {
+    const names = ['ROOT', 'GIT_ROOT', 'SESSION_ROOT', 'AWAY', 'SESSIONS_DIR', 'OWN_SESSIONS_DIR'];
+    const url = new URL('./root.mjs', import.meta.url).href;
+    const code = `const root = await import(${JSON.stringify(url)});
+      console.log(JSON.stringify(${JSON.stringify(names)}.map((name) => root[name])));`;
+    const env = { ...process.env, CLAUDE_KIT_SESSION_ROOT: plain };
+    for (const name of ['CLAUDE_KIT_ROOT', 'CLAUDE_PROJECT_DIR', 'CLAUDE_KIT_AWAY_FROM'])
+      delete env[name];
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+      encoding: 'utf8',
+      cwd: inOther,
+      env,
+    });
+    const sessions = path.join(base, 'state', 'projects', root.projectHash(other), 'sessions');
+    assert.deepEqual(JSON.parse(run.stdout), [
+      root.canonical(other),
+      root.canonical(other),
+      root.ROOT,
+      false,
+      sessions,
+      root.SESSIONS_DIR,
+    ]);
+  });
+
+  test('the note about the shell of a Claude process', () => {
+    assert.equal(root.claudePid({ CLAUDE_PID: '4242' }), 4242);
+    assert.equal(root.claudePid({ CLAUDE_PID: 'x' }), process.ppid);
+    assert.equal(root.claudePid({}), process.ppid);
+    const pid = 4_200_003;
+    assert.equal(root.readShell(pid), null);
+    root.noteShell({ follows: true, born: '77' }, pid);
+    const note = root.readShell(pid);
+    assert.deepEqual([note.follows, note.born, note.root], [true, '77', root.ROOT]);
+    // A hook of that process reads it; one of another process has a pinned root.
+    const url = new URL('./root.mjs', import.meta.url).href;
+    const code = `const root = await import(${JSON.stringify(url)});
+      console.log(JSON.stringify(root.shellFollows()));`;
+    const read = (claude) =>
+      spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_PID: String(claude) },
+      }).stdout.trim();
+    assert.equal(read(pid), 'true');
+    assert.equal(read(pid + 1), 'false');
+    root.dropShell(pid);
+    assert.equal(root.readShell(pid), null);
+    assert.equal(read(pid), 'false');
   });
 });

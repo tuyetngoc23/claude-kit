@@ -212,3 +212,105 @@ describe('a line that works here', () => {
     assert.equal(worksElsewhere(`cd ${other} && make`, { cwd: root, also }), true);
   });
 });
+
+describe('a line judged for another clone', () => {
+  test('the names of the shell stand for where the session started', () => {
+    const url = new URL('./session-queue-where.mjs', import.meta.url).href;
+    const code = `const { whyHere } = await import(${JSON.stringify(url)});
+      const lines = JSON.parse(process.argv[1]);
+      console.log(JSON.stringify(lines.map((line) => whyHere(line, { cwd: ${JSON.stringify(root)} }))));`;
+    const lines = ['rm -rf $CLAUDE_KIT_ROOT/src', `cd ${other} && rm -rf src`, 'make'];
+    const read = (from) => {
+      const env = { ...process.env, CLAUDE_KIT_ROOT: other, CLAUDE_KIT_AWAY_FROM: from };
+      const args = ['--input-type=module', '-e', code, JSON.stringify(lines)];
+      return JSON.parse(spawnSync(process.execPath, args, { encoding: 'utf8', env }).stdout);
+    };
+    // Asked for `other`: the first line and the last work where the session started.
+    assert.deepEqual(read(root), [null, 'here', null]);
+    assert.deepEqual(read('')[0], 'names a path here');
+  });
+});
+
+describe('ckit on a line, by how the shell of the session finds its root', () => {
+  const url = new URL('./session-queue-where.mjs', import.meta.url).href;
+  const code = `const { whyHere } = await import(${JSON.stringify(url)});
+    const lines = JSON.parse(process.argv[1]);
+    console.log(JSON.stringify(lines.map((line) => whyHere(line, { cwd: ${JSON.stringify(root)} }))));`;
+  const PID = 4_200_001;
+  const lines = [
+    'ckit verify',
+    `cd ${other} && ckit verify`,
+    `cd ${other}/src && ckit draft put`,
+    `cd ${scratch} && ckit verify`,
+    `cd ${other} && CLAUDE_KIT_ROOT=${root} ckit verify`,
+    `cd ${other} && CLAUDE_KIT_ROOT=$PWD ckit verify`,
+    `CLAUDE_KIT_ROOT=${other} ckit verify`,
+    `cd ${other} && ckit guard run -- npm test`,
+    `cd ${other} && rm -rf $CLAUDE_KIT_SESSION_ROOT/src`,
+  ];
+  // `at` is the root of the hook, `from` where the session started when that is another clone.
+  const read = ({ at = root, from = '', follows }) => {
+    const note = path.join(base, 'state', 'shells', `${PID}.json`);
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, JSON.stringify({ follows }));
+    const env = { ...process.env, CLAUDE_KIT_ROOT: at, CLAUDE_KIT_AWAY_FROM: from };
+    const args = ['--input-type=module', '-e', code, JSON.stringify(lines)];
+    const run = spawnSync(process.execPath, args, {
+      encoding: 'utf8',
+      env: { ...env, CLAUDE_PID: String(PID) },
+    });
+    return JSON.parse(run.stdout);
+  };
+  const HERE = 'ckit';
+
+  test('a shell that follows: ckit works in the checkout the line stands in', () => {
+    assert.deepEqual(read({ follows: true }), [
+      HERE,
+      null,
+      null,
+      HERE,
+      HERE,
+      null,
+      null,
+      null,
+      'names a path here',
+    ]);
+  });
+
+  test('a shell with a pinned root: ckit works where the session started, as before', () => {
+    assert.deepEqual(read({ follows: false }).slice(0, 8), [
+      HERE,
+      HERE,
+      HERE,
+      HERE,
+      HERE,
+      null,
+      HERE,
+      null,
+    ]);
+  });
+
+  test('judged for the other clone: the lines that run ckit there, by the same rule', () => {
+    const there = { at: other, from: root };
+    assert.deepEqual(read({ ...there, follows: true }).slice(0, 8), [
+      null,
+      HERE,
+      HERE,
+      null,
+      null,
+      HERE,
+      HERE,
+      HERE,
+    ]);
+    assert.deepEqual(read({ ...there, follows: false }).slice(0, 8), [
+      null,
+      null,
+      null,
+      null,
+      null,
+      HERE,
+      HERE,
+      HERE,
+    ]);
+  });
+});

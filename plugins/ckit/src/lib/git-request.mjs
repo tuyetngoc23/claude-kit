@@ -2,7 +2,8 @@
 // run without its prompt only in a turn that such a message started.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isSessionId, sessionDir } from './manifest.mjs';
+import { isSessionId } from './manifest.mjs';
+import { OWN_SESSIONS_DIR } from './root.mjs';
 import { lastPromptId, planStart, promptTrail } from './transcript.mjs';
 
 const FILE = 'git-request.json';
@@ -219,7 +220,8 @@ const ownerOf = (mark) =>
 const idOf = (promptId) => (typeof promptId === 'string' && promptId ? promptId : null);
 const listOf = (words) =>
   Array.isArray(words) ? words.filter((word) => typeof word === 'string') : [];
-const markerFile = (sessionId) => path.join(sessionDir(sessionId), FILE);
+// The mark belongs to the session: a call judged for another clone reads the same one.
+const markerFile = (sessionId) => path.join(OWN_SESSIONS_DIR, sessionId, FILE);
 
 // Undefined without a mark, null for one that cannot be read. A mark is written in place, so
 // a reader can catch it empty or half written: it looks once more.

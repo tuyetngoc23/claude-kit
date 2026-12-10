@@ -832,6 +832,54 @@ describe('hook process', () => {
     assert.match(text, new RegExp(`export CLAUDE_KIT_ROOT='${root}'`));
   });
 
+  test('with the clones looked after, the shell of a new process follows where it stands', () => {
+    const envFile = path.join(root, 'env-follow.sh');
+    const clones = path.join(root, 'clones.json');
+    fs.writeFileSync(clones, JSON.stringify({ policy: { otherCheckouts: 'clones' } }));
+    const shells = path.join(state, 'shells');
+    const note = path.join(shells, `${process.pid}.json`);
+    const gone = path.join(shells, '4200004.json');
+    fs.mkdirSync(shells, { recursive: true });
+    fs.writeFileSync(gone, JSON.stringify({ follows: true }));
+    // One session start of the Claude process this test stands in for, and what its shell gets.
+    const begin = (source, config) => {
+      fs.rmSync(envFile, { force: true });
+      const input = { hook_event_name: 'SessionStart', session_id: sessionId, cwd: root, source };
+      spawnSync(process.execPath, [hook], {
+        input: JSON.stringify(input),
+        env: {
+          ...process.env,
+          CLAUDE_ENV_FILE: envFile,
+          CLAUDE_PID: String(process.pid),
+          CLAUDE_KIT_CONFIG: config,
+        },
+        encoding: 'utf8',
+      });
+      return fs.readFileSync(envFile, 'utf8');
+    };
+    const FOLLOWS = new RegExp(
+      `^unset CLAUDE_KIT_ROOT\\nexport CLAUDE_KIT_SESSION_ROOT='${root}'$`,
+      'm',
+    );
+    const PINNED = new RegExp(`^export CLAUDE_KIT_ROOT='${root}'$`, 'm');
+    const first = begin('startup', clones);
+    assert.match(first, FOLLOWS);
+    assert.doesNotMatch(first, PINNED);
+    assert.match(first, /export PATH='[^']*\/bin':"\$PATH"/);
+    assert.equal(JSON.parse(fs.readFileSync(note, 'utf8')).follows, true);
+    // The note of a process that is gone goes with it.
+    assert.equal(fs.existsSync(gone), false);
+    // The shell of a running process keeps its way, whatever the setting says by then.
+    assert.match(begin('clear', ''), FOLLOWS);
+    assert.match(begin('compact', ''), FOLLOWS);
+    assert.match(begin('resume', ''), FOLLOWS);
+    // A new process reads the setting again, and without it nothing is noted.
+    assert.match(begin('startup', ''), PINNED);
+    assert.equal(fs.existsSync(note), false);
+    assert.match(begin('clear', clones), FOLLOWS);
+    fs.rmSync(note, { force: true });
+  });
+
   test('policy.git allow in the project config lifts the git block', () => {
     const file = path.join(
       process.env.CLAUDE_KIT_CONFIG_DIR,

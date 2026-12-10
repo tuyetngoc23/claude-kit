@@ -82,6 +82,7 @@ export const DEFAULTS = {
     installs: 'ask',
     protectedDirs: [],
     otherCheckoutPorts: 'deny',
+    otherCheckouts: 'ignore',
   },
   subagentContext: { files: ['AGENTS.md', 'CLAUDE.local.md'] },
   langPolicy: { enabled: true, file: null },

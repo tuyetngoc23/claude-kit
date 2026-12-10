@@ -13,6 +13,8 @@ Run from anywhere inside the repository:
 
 Invoke the skill once per session, then run the command directly. Agents without a session id omit it and pass `--files <paths you changed>`.
 
+For work in another clone or worktree of the repository, run the command there (`cd <clone> && ckit reuse …`): `ckit` reads the changes and the records of the checkout the shell stands in. Only a session whose shell still has a root set (`echo $CLAUDE_KIT_ROOT` prints a path) writes `CLAUDE_KIT_ROOT=<clone>` before `ckit`.
+
 Scope: declarations in uncommitted source files (tests, stories and generated files excluded) whose code differs from HEAD, written by any session, agent or person. Committed code is not listed; for that, see `/ckit:project-map` and the project's own notes.
 
 ## When

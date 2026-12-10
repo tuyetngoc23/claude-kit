@@ -1,5 +1,6 @@
 // Run: node --test src/lib/git-request.test.mjs
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -478,5 +479,28 @@ describe('a plan approved with a clear', () => {
     // Without the transcript of that session nothing tells which turn it stopped in.
     fs.rmSync(fileOf(first));
     assert.equal(read(opened(first)).requested, false);
+  });
+});
+
+describe('a call judged for another clone', () => {
+  test('reads the request the session noted where it started', () => {
+    const id = 'eeeeeeee-0000-0000-0000-000000000000';
+    noteRequest(id, 'commit and push', { promptId: 'prompt-9' });
+    const clone = path.join(root, 'clone');
+    fs.mkdirSync(clone, { recursive: true });
+    const url = new URL('./git-request.mjs', import.meta.url).href;
+    const code = `const { readRequest } = await import(${JSON.stringify(url)});
+      console.log(JSON.stringify(readRequest(${JSON.stringify(id)}, { promptId: 'prompt-9' })));`;
+    const read = (from) => {
+      const env = { ...process.env, CLAUDE_KIT_ROOT: clone, CLAUDE_KIT_AWAY_FROM: from };
+      const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+        encoding: 'utf8',
+        env,
+      });
+      return JSON.parse(run.stdout);
+    };
+    assert.deepEqual(read(root), { requested: true, words: ['commit', 'push'], known: true });
+    // A session that started in the clone itself has no mark there.
+    assert.deepEqual(read(''), { requested: false, words: [], known: false });
   });
 });

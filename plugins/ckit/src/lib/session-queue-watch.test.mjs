@@ -25,7 +25,7 @@ process.env.CLAUDE_KIT_STATE_DIR = path.join(base, 'state');
 process.env.CLAUDE_KIT_CONFIG_DIR = path.join(base, 'config');
 const queue = await import('./session-queue.mjs');
 const watch = await import('./session-queue-watch.mjs');
-const { baselineFile, readAbsent, recordChanges, saveBaseline, sessionDir } =
+const { baselineFile, readAbsent, readManifest, recordChanges, saveBaseline, sessionDir } =
   await import('./manifest.mjs');
 
 const A = 'aaaaaaaa-0000-0000-0000-000000000000';
@@ -191,5 +191,129 @@ describe('closeWatch', () => {
     assert.deepEqual(close('toolu_bad'), { rels: [], touched: [] });
     assert.deepEqual(close('toolu_none'), { rels: [], touched: [] });
     assert.deepEqual(close('../x'), { rels: [], touched: [] });
+  });
+});
+
+describe('commands of two sessions that run at the same time', () => {
+  const owner = (pid, sessionId, statusFile) => ({ pid, born: null, statusFile, sessionId });
+  // Both sessions are at work: a command counts as running while the turn of its session is open.
+  const tickets = (statusFile = null) => {
+    const entry = { mode: 'auto', lanes: 2, turn: { id: 'p1', agent: false } };
+    const a = queue.enter(owner(process.pid, A, statusFile), entry);
+    const b = queue.enter(owner(process.ppid, B, null), entry);
+    return { a: a.mine.seq, b: b.mine.seq };
+  };
+  const begin = (id, sessionId, seq, line) => watch.openWatch(id, { sessionId, seq, line });
+  // As if the commands of these calls had started that long ago.
+  const age = (ms, ...ids) => {
+    for (const id of ids) {
+      const noted = JSON.parse(fs.readFileSync(watch.watchFile(id), 'utf8'));
+      fs.writeFileSync(watch.watchFile(id), JSON.stringify({ ...noted, at: noted.at - ms }));
+    }
+  };
+  // The end of a command as the session guard handles it: what the watch saw is recorded.
+  const end = (id, sessionId) => {
+    const seen = watch.closeWatch(id, sessionId);
+    const joint = seen.files.filter((entry) => entry.joint).map(({ rel, joint }) => [rel, joint]);
+    recordChanges(sessionId, seen.rels);
+    seen.done();
+    return { rels: [...seen.rels].sort(), joint: Object.fromEntries(joint) };
+  };
+  const NONE = { rels: [], joint: {} };
+
+  test('a file that only one of the two lines names is of that session', () => {
+    const { a, b } = tickets();
+    begin('toolu_a', A, a, 'python3 tools/gen.py ./src/a.ts');
+    begin('toolu_b', B, b, 'node scripts/fix.mjs');
+    age(60_000, 'toolu_a', 'toolu_b');
+    fs.appendFileSync(file('src/a.ts'), '// generated\n');
+    // The command that ends first leaves the file to the one whose line names it.
+    assert.deepEqual(end('toolu_b', B), NONE);
+    assert.deepEqual(end('toolu_a', A), { rels: ['src/a.ts'], joint: {} });
+    // The command that names it keeps it for itself when it ends first.
+    begin('toolu_a2', A, a, 'python3 tools/gen.py c.ts');
+    begin('toolu_b2', B, b, 'node scripts/fix.mjs');
+    age(60_000, 'toolu_a2', 'toolu_b2');
+    fs.appendFileSync(file('src/c.ts'), '// generated\n');
+    assert.deepEqual(end('toolu_a2', A), { rels: ['src/c.ts'], joint: {} });
+    assert.deepEqual(end('toolu_b2', B), NONE);
+    assert.deepEqual([readManifest(A).sort(), readManifest(B)], [['src/a.ts', 'src/c.ts'], []]);
+  });
+
+  test('a short command beside a long one takes what changed while it ran', () => {
+    const { a, b } = tickets();
+    begin('toolu_a', A, a, 'npm test');
+    age(10 * 60_000, 'toolu_a');
+    begin('toolu_b', B, b, 'python3 tools/gen.py');
+    fs.appendFileSync(file('src/b.ts'), '// generated\n');
+    assert.deepEqual(end('toolu_b', B), { rels: ['src/b.ts'], joint: {} });
+    assert.deepEqual(end('toolu_a', A), NONE);
+  });
+
+  test('two commands of about the same length share a file that neither line names', () => {
+    const { a, b } = tickets();
+    begin('toolu_a', A, a, 'npm run codemod');
+    begin('toolu_b', B, b, 'python3 tools/gen.py');
+    age(60_000, 'toolu_a', 'toolu_b');
+    fs.appendFileSync(file('src/c.ts'), '// generated\n');
+    const first = { 'src/c.ts': { with: [A], first: true } };
+    assert.deepEqual(end('toolu_b', B), { rels: ['src/c.ts'], joint: first });
+    const second = { 'src/c.ts': { with: [B], first: false } };
+    assert.deepEqual(end('toolu_a', A), { rels: ['src/c.ts'], joint: second });
+    assert.deepEqual([readManifest(A), readManifest(B)], [['src/c.ts'], ['src/c.ts']]);
+    const held = queue.readQueue().map((ticket) => ticket.data.turn.files);
+    assert.deepEqual(held, [['src/c.ts'], ['src/c.ts']]);
+    // Nothing of the exchange between the two is left behind.
+    assert.deepEqual(fs.readdirSync(watch.WATCH_DIR), []);
+  });
+
+  test('a command of a session that waits for the user, or has no place, does not count', () => {
+    const status = path.join(base, 'status-a.json');
+    const say = (state) =>
+      fs.writeFileSync(status, JSON.stringify({ pid: process.pid, status: state }));
+    say('waiting');
+    const { a, b } = tickets(status);
+    begin('toolu_a', A, a, 'npm run codemod');
+    begin('toolu_none', A, null, 'npm run codemod');
+    begin('toolu_b', B, b, 'python3 tools/gen.py');
+    age(60_000, 'toolu_a', 'toolu_none', 'toolu_b');
+    fs.appendFileSync(file('src/c.ts'), '// generated\n');
+    assert.deepEqual(end('toolu_b', B), { rels: ['src/c.ts'], joint: {} });
+    // The user has answered: the command of the other session runs from here on.
+    say('busy');
+    begin('toolu_b2', B, b, 'python3 tools/gen.py');
+    age(60_000, 'toolu_b2');
+    fs.appendFileSync(file('src/b.ts'), '// generated\n');
+    assert.deepEqual(Object.keys(end('toolu_b2', B).joint), ['src/b.ts']);
+  });
+
+  test('a watch that a call left behind is taken away, not one of another thread or session', () => {
+    open('toolu_1');
+    open('toolu_2', { agent: 'agent-1' });
+    watch.openWatch('toolu_3', { sessionId: A });
+    open('toolu_4');
+    fs.mkdirSync(path.join(watch.WATCH_DIR, 'toolu_1'));
+    fs.writeFileSync(path.join(watch.WATCH_DIR, 'toolu_1.joint'), '');
+    assert.equal(watch.dropWatches(B, { keep: 'toolu_4' }), 1);
+    const left = ['toolu_2.json', 'toolu_3.json', 'toolu_4.json'];
+    assert.deepEqual(fs.readdirSync(watch.WATCH_DIR).sort(), left);
+    assert.equal(watch.dropWatches(B, { agent: 'agent-1' }), 1);
+    assert.equal(watch.dropWatches(B), 1);
+    assert.deepEqual(fs.readdirSync(watch.WATCH_DIR), ['toolu_3.json']);
+  });
+
+  test('the mark of a command that ran on the yes of the user says so at its end', () => {
+    open('toolu_w', { wide: true, asked: true });
+    assert.deepEqual(watch.closeWatch('toolu_w', B).wide, { asked: true });
+    open('toolu_w2', { wide: true });
+    assert.deepEqual(watch.closeWatch('toolu_w2', B).wide, { asked: false });
+    open('toolu_3');
+    assert.equal(watch.closeWatch('toolu_3', B).wide, undefined);
+  });
+
+  test('the words of a line that may name a file are kept, options and short words are not', () => {
+    const line = "cd src && python3 ./tools/gen.py --out 'src/a.ts' -v > log.txt";
+    const kept = ['src', 'python3', 'tools/gen.py', 'src/a.ts', 'log.txt'];
+    assert.deepEqual(watch.namesOf(line), kept);
   });
 });

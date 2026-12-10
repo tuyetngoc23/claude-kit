@@ -4,7 +4,7 @@ import { gitMode, loadConfig } from './config.mjs';
 import { canPrompt, INSTALL_WORD, installVerdict, isDependencyReason } from './install-rules.mjs';
 import { machineLookup } from './installs.mjs';
 import { evaluateCommand } from './policy.mjs';
-import { IN_GIT } from './root.mjs';
+import { IN_GIT, SESSION_ROOT } from './root.mjs';
 
 // 'ask' unless the user switched the install rules off; a config that cannot be read stays strict.
 export function installPolicy() {
@@ -20,7 +20,8 @@ export function installPolicy() {
 export function gitPolicy() {
   let mode = 'readonly';
   try {
-    mode = gitMode(loadConfig().policy?.git);
+    // The mode of the directory the session started in, also for a call judged in another clone.
+    mode = gitMode(loadConfig({ root: SESSION_ROOT }).policy?.git);
   } catch {
     mode = 'readonly';
   }

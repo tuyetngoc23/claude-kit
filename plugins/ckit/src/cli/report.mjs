@@ -1,6 +1,6 @@
 // What the reports of `ckit timing` and `ckit usage` share: an error the command reports itself,
 // a date option, the sessions of this directory and the pieces of a row.
-import { canonical, isUnderRoot, ROOT } from '../lib/root.mjs';
+import { canonical, isUnderRoot, SESSION_ROOT } from '../lib/root.mjs';
 
 const LABEL = 13;
 
@@ -21,13 +21,14 @@ export function dateOf(text, flag) {
   return at;
 }
 
-// Whether a session that began in `cwd` belongs to this directory; each place is resolved once.
-export function sessionsHere() {
+// Whether a session that began in `cwd` belongs to the directory this session started in; each
+// place is resolved once. A shell that follows another checkout still reports on its own sessions.
+export function sessionsHere(root = SESSION_ROOT) {
   const places = new Map();
   return (cwd) => {
     if (!places.has(cwd)) {
       const real = canonical(cwd);
-      places.set(cwd, real === ROOT || isUnderRoot(real, ROOT));
+      places.set(cwd, real === root || isUnderRoot(real, root));
     }
     return places.get(cwd);
   };

@@ -233,6 +233,11 @@
           "default": "deny",
           "description": "deny: a command naming a local URL that is served from another checkout of the same repository is refused, because it would test the other working tree; a command that only searches for or prints the URL passes. allow: no check."
         },
+        "otherCheckouts": {
+          "enum": ["ignore", "clones"],
+          "default": "ignore",
+          "description": "clones: a session that changes files in another clone or worktree of the repository it started in follows the rules of that clone as well: its session queue, its record of who changed what, the note about a file another session changed, and the git rules about the work of other sessions. `ckit` commands then run on the checkout the shell stands in. ignore: only the directory a session started in is looked after."
+        },
         "$comment": { "type": "string" }
       }
     },

@@ -2,7 +2,8 @@
 // the directory, and marks where a turn ends. hooks/session-queue.mjs loads it for each event.
 import fs from 'node:fs';
 import path from 'node:path';
-import { GIT_ROOT, QUEUE_DIR, ROOT } from '../src/lib/root.mjs';
+import { AWAY, GIT_ROOT, projectHash, QUEUE_DIR, ROOT, STATE_DIR } from '../src/lib/root.mjs';
+import { emit, IN_DIR, LEAD, pause, PLACE, THIS_DIR } from './hook-output.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
@@ -11,19 +12,35 @@ const QUEUE_MODES = new Set(['acceptEdits', 'auto', 'bypassPermissions', 'dontAs
 const TICKET = /^\d+\.json$/;
 const STOP_GIT_MS = 5000;
 const STOP_RACE_MS = 2000;
+// What the queue of another clone gets to end a turn in: less than the hook itself has.
+const STOP_MS = 12_000;
+const STOP_FAILURE_MS = 4000;
 
 const HOLDER_NOTE = (waiting) =>
-  `session queue: ${plural(waiting, 'other session')} ${waiting === 1 ? 'waits' : 'wait'} for this directory. They start when this turn is over and the files this session changed are committed and pushed. If the user's message asked for git, commit and push your files when the work is done. If it did not, do not commit on your own: end your reply with one line that names the files left uncommitted.`;
-export const KEEP_WAITING =
-  'session queue: this session still waits for its turn in this directory, and the call that was held back has not run. Make the same call again to keep its place: it waits and runs when the session ahead is done. Stop only if the user told you not to wait.';
+  `${LEAD} ${plural(waiting, 'other session')} ${waiting === 1 ? 'waits' : 'wait'} for ${THIS_DIR}. They start when this turn is over and the files this session changed are committed and pushed. If the user's message asked for git, commit and push your files when the work is done. If it did not, do not commit on your own: end your reply with one line that names the files left uncommitted.`;
+export const KEEP_WAITING = `${LEAD} this session still waits for its turn ${IN_DIR}, and the call that was held back has not run. Make the same call again to keep its place: it waits and runs when the session ahead is done. Stop only if the user told you not to wait.`;
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-const print = (value) => process.stdout.write(JSON.stringify(value));
+const print = emit;
 const tell = (fields) => print({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } });
 
-function anyTicket() {
+function hasTicket(dir) {
   try {
-    return fs.readdirSync(path.join(QUEUE_DIR, 'tickets')).some((name) => TICKET.test(name));
+    return fs.readdirSync(dir).some((name) => TICKET.test(name));
+  } catch {
+    return false;
+  }
+}
+
+const anyTicket = () => hasTicket(path.join(QUEUE_DIR, 'tickets'));
+const queueOf = (root) => path.join(STATE_DIR, 'projects', projectHash(root), 'queue', 'tickets');
+
+// Whether any directory on this machine has a session in its queue.
+function anyTicketAnywhere() {
+  const projects = path.join(STATE_DIR, 'projects');
+  try {
+    const names = fs.readdirSync(projects);
+    return names.some((name) => hasTicket(path.join(projects, name, 'queue', 'tickets')));
   } catch {
     return false;
   }
@@ -32,13 +49,91 @@ function anyTicket() {
 export async function run(input, env = process.env) {
   const event = input?.hook_event_name;
   if (event !== 'PreToolUse' && event !== 'Stop' && event !== 'StopFailure') return;
+  if (!AWAY && (await elsewhere(input, env))) return;
+  return here(input, env);
+}
+
+async function here(input, env) {
   const ctx = await context(input, env);
   if (!ctx) return;
   // Sessions that work side by side follow rules of their own, loaded only where they apply.
   if (ctx.settings.lanes > 1) return (await import('./session-queue-side.mjs')).run(input, ctx);
-  if (event === 'PreToolUse') await before(input, ctx);
+  if (input.hook_event_name === 'PreToolUse') await before(input, ctx);
   // A subagent's stop is not the end of the session's turn.
   else if (!input.agent_id) await turnEnd(input, ctx);
+}
+
+// With policy.otherCheckouts "clones" a call that works in another clone of the repository goes
+// through the queue of that clone too, and a turn ends in every queue its process is in.
+async function elsewhere(input, env) {
+  if (env.CLAUDE_KIT_SESSION_QUEUE === 'off') return false;
+  const call = input.hook_event_name === 'PreToolUse';
+  if (call && !EDIT_TOOLS.has(input.tool_name) && input.tool_name !== 'Bash') return false;
+  const candidate =
+    call && (QUEUE_MODES.has(input.permission_mode) || env.CLAUDE_CODE_SESSION_ATTENDED === '0');
+  let places = [];
+  let visits = [];
+  let dispatch = null;
+  try {
+    // Most calls end here: this session would queue nowhere, and no queue holds a ticket.
+    if (!candidate && !anyTicketAnywhere()) return false;
+    const { loadConfig } = await import('../src/lib/config.mjs');
+    if (loadConfig().policy?.otherCheckouts !== 'clones') return false;
+    const { heldElsewhere } = await import('../src/lib/session-queue-across.mjs');
+    const held = heldElsewhere([process.ppid, Number(env.CLAUDE_PID)]);
+    const across = await import('./checkout-dispatch.mjs');
+    if (call) {
+      places = across.guestsOf('queue', input);
+      // A session the user attends to has business only in a queue that holds tickets.
+      if (!candidate) places = places.filter((place) => hasTicket(queueOf(place)));
+      const due = held.filter(({ ticket }) => dueVisit(ticket, input, candidate));
+      visits = due.map(({ root }) => root).filter((root) => !places.includes(root));
+    } else if (!input.agent_id) places = held.map(({ root }) => root);
+    dispatch = across.dispatch;
+  } catch {
+    return false;
+  }
+  if (!places.length && !visits.length) return false;
+  const main = { run: (event) => here(event, env), tidy: (event) => tidy(event, env) };
+  const stops = input.hook_event_name === 'Stop' ? STOP_MS : STOP_FAILURE_MS;
+  const options = { places: [...new Set(places)], visits: [...new Set(visits)], env };
+  await dispatch('queue', input, main, { ...options, budgetMs: call ? 0 : stops });
+  return true;
+}
+
+// Whether the ticket this process holds in the queue of another clone has to hear of a call that
+// does not work there: a new turn holds no file of the one before, and a stale label or place goes.
+function dueVisit({ data }, input, candidate) {
+  if (data.pane?.pid && !answers(data.pane.pid)) return true;
+  if (!data.granted) return !candidate;
+  return !input.agent_id && Boolean(data.wide || data.turn?.id !== (input.prompt_id ?? 'turn'));
+}
+
+// The call does not work in this directory, where its process holds a ticket: see `dueVisit`.
+export async function visit(input, env = process.env) {
+  const ctx = await context(input, env);
+  if (!ctx) return;
+  const { settings, queue, owner } = ctx;
+  const mine = queue.readQueue().find((ticket) => queue.isMine(ticket, owner));
+  if (!mine) return;
+  await dropLabel(ctx, mine);
+  const mode = input.permission_mode;
+  if (!mine.data.granted) {
+    if (!queue.takesPart(mode, settings, env)) queue.leave(owner);
+    return;
+  }
+  const turn = { id: input.prompt_id ?? 'turn', agent: Boolean(input.agent_id) };
+  const lanes = settings.lanes;
+  queue.enter(owner, { mode, create: false, lanes, turn: lanes > 1 ? turn : null });
+}
+
+// A wait that was stopped because another clone answered for the call leaves no note on the
+// ticket: the next call would report it as a call the user stopped.
+export async function tidy(input, env = process.env) {
+  const ctx = await context(input, env);
+  if (!ctx || ctx.settings.lanes < 2) return;
+  const { endWait } = await import('../src/lib/session-queue-lanes.mjs');
+  endWait(ctx.owner);
 }
 
 // What every event needs, or null where the queue has nothing to do.
@@ -134,10 +229,33 @@ const lastStop = ({ closed = 0, closedBefore = 0 }, atOnce) =>
 export async function keepsTurn(input, env = process.env) {
   if (input?.hook_event_name !== 'Stop' || input.agent_id) return false;
   const ctx = await context(input, env);
-  if (!ctx) return false;
-  const tickets = ctx.queue.readQueue();
-  const mine = tickets.find((ticket) => ctx.queue.isMine(ticket, ctx.owner));
-  return gaveUp(input, mine, tickets[0], { atOnce: false, lanes: ctx.settings.lanes });
+  if (ctx) {
+    const tickets = ctx.queue.readQueue();
+    const mine = tickets.find((ticket) => ctx.queue.isMine(ticket, ctx.owner));
+    if (gaveUp(input, mine, tickets[0], { atOnce: false, lanes: ctx.settings.lanes })) return true;
+  }
+  return AWAY ? false : keptElsewhere(input, env);
+}
+
+// The same question to the queues of the other clones this process works in: each of them
+// sends the stop back on its own.
+async function keptElsewhere(input, env) {
+  if (env.CLAUDE_KIT_SESSION_QUEUE === 'off' || !anyTicketAnywhere()) return false;
+  const [{ loadConfig }, queue, { isSessionId }, { heldElsewhere }] = await Promise.all([
+    import('../src/lib/config.mjs'),
+    import('../src/lib/session-queue.mjs'),
+    import('../src/lib/manifest.mjs'),
+    import('../src/lib/session-queue-across.mjs'),
+  ]);
+  if (loadConfig().policy?.otherCheckouts !== 'clones') return false;
+  const owner = queue.ownerOf(isSessionId(input.session_id) ? input.session_id : null, env);
+  for (const { root, ticket, queue: tickets } of heldElsewhere([owner.pid])) {
+    if (!queue.isMine(ticket, owner)) continue;
+    const settings = queue.queueSettings(loadConfig({ root }).sessionQueue, env);
+    const asked = { atOnce: false, lanes: settings.lanes };
+    if (settings.enabled && gaveUp(input, ticket, tickets[0], asked)) return true;
+  }
+  return false;
 }
 
 async function before(input, ctx) {
@@ -222,7 +340,7 @@ async function waiting(input, ctx, state, held) {
     if (says.ask) {
       const who = held
         ? `${queue.labelOf(held.head, held.turn.status)} ${queue.whyHeld(held)}`
-        : 'another session holds this directory';
+        : `another session holds ${THIS_DIR}`;
       const { askNow } = await import('./session-queue-text.mjs');
       tell({ permissionDecision: 'ask', permissionDecisionReason: askNow(says.ask, who) });
     }
@@ -237,7 +355,7 @@ async function waiting(input, ctx, state, held) {
   const first = tellFirstMs(input, state.mine, ctx);
   const slice = first ? { ...settings, sliceMs: first } : settings;
   const waited = await withLabel(ctx, head ? [head] : [], () =>
-    queue.waitForTurn(owner, slice, { mode: input.permission_mode }),
+    queue.waitForTurn(owner, slice, { mode: input.permission_mode, sleep: pause }),
   );
   if (waited.outcome === 'granted') return holding(input, ctx, waited.state, waited);
   // Nobody is left to hear the answer of a hook whose Claude process has ended.
@@ -253,7 +371,7 @@ async function waiting(input, ctx, state, held) {
     ? `${queue.labelOf(ahead.head, ahead.turn.status)} ${queue.whyHeld(ahead)}`
     : 'another session holds it';
   const { tellFirst } = await import('./session-queue-text.mjs');
-  deny(tellFirst('for its turn in this directory', who, settings.sliceMs));
+  deny(tellFirst(`for its turn ${IN_DIR}`, who, settings.sliceMs));
 }
 
 const deny = (reason) => tell({ permissionDecision: 'deny', permissionDecisionReason: reason });
@@ -261,13 +379,13 @@ const deny = (reason) => tell({ permissionDecision: 'deny', permissionDecisionRe
 function denyText(queue, held, settings) {
   const who = held
     ? `${queue.labelOf(held.head, held.turn.status)} ${queue.whyHeld(held)}`
-    : 'another session holds this directory';
+    : `another session holds ${THIS_DIR}`;
   const place = held ? ` This session is number ${held.place} of ${held.count} in the queue.` : '';
   const rule =
     settings.release === 'pushed' && GIT_ROOT
       ? 'it runs once the session ahead is done and its work is committed and pushed'
       : 'it runs once the turn of the session ahead is over';
-  return `session queue: not this session's turn yet. ${who}.${place} This is a wait, not a refusal, and it can come back many times over hours: make the same call again each time, at once, without counting the rounds and without reporting back, because a turn that ends here leaves the user's request undone; ${rule}. Reading and searching are not held back. Do not make the change another way. Only the user can let this session pass (\`ckit queue release\`).`;
+  return `${LEAD} not this session's turn yet. ${who}.${place} This is a wait, not a refusal, and it can come back many times over hours: make the same call again each time, at once, without counting the rounds and without reporting back, because a turn that ends here leaves the user's request undone; ${rule}. Reading and searching are not held back. Do not make the change another way. Only the user can let this session pass (\`ckit queue release\`).`;
 }
 
 function span(ms) {
@@ -281,7 +399,7 @@ function grantText(queue, data) {
   const changed = files.length
     ? `Files changed in the meantime: ${queue.listed(files, 20)}. Read`
     : 'The working tree may have changed in the meantime: read';
-  return `session queue: this session waited ${span(Date.now() - data.at)} for ${data.ahead.join(', ')} and now holds this directory. ${changed} a file again before you edit it, because what you read before the wait may be out of date.`;
+  return `${LEAD} this session waited ${span(Date.now() - data.at)} for ${data.ahead.join(', ')} and now holds ${THIS_DIR}. ${changed} a file again before you edit it, because what you read before the wait may be out of date.`;
 }
 
 // What the session guard says to a shell call that would wait: `deny`, or `ask` with its
@@ -373,6 +491,6 @@ async function turnEnd(input, { settings, queue, owner }) {
   const left = pending.kind === 'unpushed' ? 'committed but not pushed' : 'not committed';
   // For the user, not for Claude: whether to commit is theirs to decide.
   print({
-    systemMessage: `ckit queue: ${plural(waiting, 'session')} ${waiting === 1 ? 'waits' : 'wait'} for this one, which leaves ${plural(pending.files.length, 'file')} ${left}: ${queue.listed(pending.files)}. Ask it to commit and push, do it yourself, or let the next session start with \`ckit queue release\`.`,
+    systemMessage: `ckit queue${PLACE && ` (${PLACE})`}: ${plural(waiting, 'session')} ${waiting === 1 ? 'waits' : 'wait'} for this one, which leaves ${plural(pending.files.length, 'file')} ${left}: ${queue.listed(pending.files)}. Ask it to commit and push, do it yourself, or let the next session start with \`ckit queue release\`.`,
   });
 }

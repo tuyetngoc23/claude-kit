@@ -31,6 +31,7 @@ fs.mkdirSync(vars.CLAUDE_KIT_CONFIG_DIR, { recursive: true });
 const pinned = JSON.stringify({ sessionQueue: { sideBySide: 1 } });
 fs.writeFileSync(path.join(vars.CLAUDE_KIT_CONFIG_DIR, 'config.json'), pinned);
 const queue = await import('../lib/session-queue.mjs');
+const rootModule = await import('../lib/root.mjs');
 const { recordChanges } = await import('../lib/manifest.mjs');
 const { startTicks } = await import('../lib/scope.mjs');
 
@@ -56,12 +57,15 @@ beforeEach(() => {
 // Lives as long as the process that started it: its input closes when that one ends.
 const SLEEP = "process.stdin.on('end', () => process.exit(0)).resume();";
 // A process that stands in for a Claude Code session, with the status file Claude Code keeps.
-const session = async (id, mode, status = 'busy') => {
+const standIn = async (id) => {
   const child = spawn(process.execPath, ['-e', SLEEP], { stdio: ['pipe', 'ignore', 'ignore'] });
   await new Promise((resolve, reject) => child.on('spawn', resolve).on('error', reject));
   children.push(child);
   const statusFile = path.join(sessions, `${child.pid}.json`);
-  const owner = { pid: child.pid, born: startTicks(child.pid), statusFile, sessionId: id };
+  return { pid: child.pid, born: startTicks(child.pid), statusFile, sessionId: id };
+};
+const session = async (id, mode, status = 'busy') => {
+  const owner = await standIn(id);
   queue.enter(owner, { mode });
   setStatus(owner, status);
   return owner;
@@ -253,5 +257,134 @@ describe('ckit queue usage', () => {
       assert.match(run.err, /^ckit queue: .+\nusage: ckit queue/);
     }
     assert.equal(pids().length, 1);
+  });
+});
+
+describe('ckit queue and the queues of other directories', () => {
+  const { projectHash, STATE_DIR } = rootModule;
+  const other = path.join(base, 'other');
+  const third = path.join(base, 'third');
+  for (const dir of [other, third]) {
+    fs.mkdirSync(dir);
+    spawnSync('git', ['-C', dir, 'init', '-q']);
+  }
+  const url = (name) => new URL(`../lib/${name}`, import.meta.url).href;
+  // A ticket in the queue of another directory, written by a process that has it as its root.
+  const enterAt = (dir, owner) => {
+    const code = `const queue = await import(${JSON.stringify(url('session-queue.mjs'))});
+      const { ensureProjectState } = await import(${JSON.stringify(url('root.mjs'))});
+      ensureProjectState();
+      queue.enter(JSON.parse(process.argv[1]), { mode: 'auto' });`;
+    const args = ['--input-type=module', '-e', code, JSON.stringify(owner)];
+    const env = { ...process.env, CLAUDE_KIT_ROOT: dir };
+    const run = spawnSync(process.execPath, args, { encoding: 'utf8', env });
+    assert.equal(run.status, 0, run.stderr);
+    setStatus(owner, 'busy');
+  };
+  const ticketsAt = (dir) => path.join(STATE_DIR, 'projects', projectHash(dir), 'queue', 'tickets');
+  const pidsAt = (dir) => queue.readQueue(ticketsAt(dir)).map((ticket) => ticket.data.pid);
+  // The command as a session runs it: Claude Code tells its shell the session and its process.
+  const as = (owner) => ({
+    CLAUDE_SESSION_ID: owner.sessionId,
+    CLAUDE_PID: String(owner.pid),
+    CLAUDE_CONFIG_DIR: path.join(base, 'claude'),
+  });
+  beforeEach(() => {
+    for (const dir of [other, third]) fs.rmSync(ticketsAt(dir), { recursive: true, force: true });
+  });
+
+  test('a session that is not in this queue is taken out of the one other queue it stands in', async () => {
+    const a = await standIn(A);
+    enterAt(other, a);
+    const out = ckit(['release', 'aaaa']);
+    assert.equal(out.code, 0, out.err);
+    assert.ok(
+      out.out.includes(`"aaaa" is in the queue of another directory: the queue of ${other}.`),
+    );
+    assert.ok(out.out.includes(`fix (aaaaaaaa) is out of the queue of ${other}.`));
+    assert.deepEqual(pidsAt(other), []);
+  });
+
+  test('the number of a ticket names a session of this directory only', async () => {
+    const a = await standIn(A);
+    enterAt(other, a);
+    const [number] = queue.readQueue(ticketsAt(other)).map((ticket) => ticket.seq);
+    const out = ckit(['release', String(number)]);
+    assert.equal(out.code, 1);
+    assert.match(out.err, /^ckit queue: nobody is in the queue of this directory$/m);
+    assert.deepEqual(pidsAt(other), [a.pid]);
+  });
+
+  test('a session this one waits for in another directory is taken out there', async () => {
+    const a = await session(A, 'auto');
+    const b = await standIn(B);
+    enterAt(other, a);
+    enterAt(other, b);
+    const out = ckit(['release', 'aaaa'], as(b));
+    assert.equal(out.code, 0, out.err);
+    assert.ok(
+      out.out.includes(
+        `This session waits for "aaaa" in another directory: the queue of ${other}.`,
+      ),
+    );
+    assert.deepEqual(pidsAt(other), [b.pid]);
+    assert.deepEqual(pids(), [a.pid]);
+  });
+
+  test('a session of this queue is taken out here, and the user hears where else it stands', async () => {
+    const a = await session(A, 'auto');
+    enterAt(other, a);
+    const out = ckit(['release', 'aaaa']);
+    assert.equal(out.code, 0, out.err);
+    assert.ok(out.out.includes(`fix (aaaaaaaa) is out of the queue of ${root}.`));
+    assert.ok(
+      out.out.includes(
+        `It is still in the queue of ${other}: \`cd <directory> && ckit queue release aaaa\` takes it out there.`,
+      ),
+    );
+    assert.deepEqual(pids(), []);
+    assert.deepEqual(pidsAt(other), [a.pid]);
+  });
+
+  test('a session in the queues of two other directories: both are named, nothing is done', async () => {
+    const a = await standIn(A);
+    enterAt(other, a);
+    enterAt(third, a);
+    const out = ckit(['release', 'aaaa']);
+    assert.equal(out.code, 1);
+    assert.match(
+      out.err,
+      /"aaaa" is in the queue of 2 other directories \(.*\) and not in this one/,
+    );
+    assert.ok(out.err.includes(other) && out.err.includes(third));
+    assert.deepEqual([pidsAt(other), pidsAt(third)], [[a.pid], [a.pid]]);
+  });
+
+  test('the status lists the other directories this session works or waits in', async () => {
+    const a = await session(A, 'auto');
+    const b = await session(B, 'auto');
+    enterAt(other, a);
+    enterAt(other, b);
+    enterAt(third, b);
+    const mine = ckit(['status'], as(b));
+    assert.ok(
+      mine.out.includes(
+        `this session in other directories:\n  ${other} · waits for a free place\n  ${third} · works there\n`,
+      ),
+      mine.out,
+    );
+    const first = ckit(['status'], as(a));
+    assert.ok(first.out.includes(`this session in other directories:\n  ${other} · works there\n`));
+    const json = JSON.parse(ckit(['status', '--json'], as(b)).out);
+    assert.deepEqual(
+      json.elsewhere.map((row) => [row.root, row.holds]),
+      [
+        [other, false],
+        [third, true],
+      ],
+    );
+    // Outside a session nothing is said about other directories.
+    assert.doesNotMatch(ckit(['status']).out, /other directories/);
+    assert.equal(JSON.parse(ckit(['status', '--json']).out).elsewhere, undefined);
   });
 });

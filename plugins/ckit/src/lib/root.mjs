@@ -26,11 +26,25 @@ export function gitToplevel(dir) {
   return out ? canonical(out) : null;
 }
 
+// Where `ckit` works in the shell of a session that follows the checkout it stands in: the
+// directory the session started in, from below it and from outside every checkout.
+export function rootInShell(sessionRoot, cwd, top = gitToplevel) {
+  const here = canonical(cwd);
+  if (here === sessionRoot || isUnderRoot(here, sessionRoot)) return sessionRoot;
+  return top(here) ?? sessionRoot;
+}
+
 // Hooks get CLAUDE_PROJECT_DIR and the Bash tool does not; the git top level makes both agree.
+// A Bash tool with CLAUDE_KIT_SESSION_ROOT in place of a pinned root follows where it stands.
 function detect(env, cwd) {
   if (env.CLAUDE_KIT_ROOT) {
     const root = canonical(env.CLAUDE_KIT_ROOT);
     return { root, gitRoot: gitToplevel(root) };
+  }
+  if (env.CLAUDE_KIT_SESSION_ROOT && !env.CLAUDE_PROJECT_DIR) {
+    const sessionRoot = canonical(env.CLAUDE_KIT_SESSION_ROOT);
+    const root = rootInShell(sessionRoot, cwd);
+    return { root, gitRoot: root === sessionRoot ? gitToplevel(root) : root, sessionRoot };
   }
   const start = env.CLAUDE_PROJECT_DIR || cwd;
   const gitRoot = gitToplevel(start);
@@ -61,6 +75,39 @@ export const PROJECT_STATE_DIR = path.join(STATE_DIR, 'projects', projectHash())
 export const SESSIONS_DIR = path.join(PROJECT_STATE_DIR, 'sessions');
 // The session queue: who may change this directory now, and who waits for it.
 export const QUEUE_DIR = path.join(PROJECT_STATE_DIR, 'queue');
+
+// A hook judges a call once more for each other clone it works in, with that clone as the root.
+// `SESSION_ROOT` is where the session started; what belongs to the session is kept in its state.
+export const AWAY = Boolean(process.env.CLAUDE_KIT_AWAY_FROM);
+export const SESSION_ROOT = AWAY
+  ? canonical(process.env.CLAUDE_KIT_AWAY_FROM)
+  : (detected.sessionRoot ?? ROOT);
+export const OWN_SESSIONS_DIR =
+  SESSION_ROOT === ROOT
+    ? SESSIONS_DIR
+    : path.join(STATE_DIR, 'projects', projectHash(SESSION_ROOT), 'sessions');
+
+// The Claude Code process this one belongs to: a hook is its child, and it exports its pid.
+export function claudePid(env = process.env) {
+  const pid = Number(env.CLAUDE_PID);
+  return Number.isInteger(pid) && pid > 1 ? pid : process.ppid;
+}
+
+export const SHELLS_DIR = path.join(STATE_DIR, 'shells');
+const shellNote = (pid) => path.join(SHELLS_DIR, `${pid}.json`);
+// What the session start noted about the shell of a Claude process: `follows`, and `born`.
+export const readShell = (pid = claudePid()) => readJson(shellNote(pid));
+
+export function noteShell(note, pid = claudePid()) {
+  fs.mkdirSync(SHELLS_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(shellNote(pid), JSON.stringify({ ...note, root: ROOT, at: Date.now() }));
+}
+
+export const dropShell = (pid = claudePid()) => fs.rmSync(shellNote(pid), { force: true });
+
+let follows = null;
+// True in a hook of a session whose shell follows the checkout it stands in: see `detect`.
+export const shellFollows = () => (follows ??= readShell()?.follows === true);
 
 export const projectConfigFile = (root = ROOT) =>
   path.join(CONFIG_DIR, 'projects', `${projectHash(root)}.json`);
