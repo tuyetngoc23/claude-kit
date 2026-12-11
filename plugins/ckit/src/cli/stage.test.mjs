@@ -292,3 +292,59 @@ describe('ckit stage', () => {
     assert.equal(ckit(A, '--check').code, 0);
   });
 });
+
+describe('ckit stage in the shell of a session that follows the checkout it stands in', () => {
+  const other = path.join(base, 'other');
+  const far = path.join(other, 'src', 'far.ts');
+  const gitAt = (...args) => spawnSync('git', ['-C', other, ...args], { encoding: 'utf8' }).stdout;
+  fs.mkdirSync(path.dirname(far), { recursive: true });
+  fs.writeFileSync(far, 'export const far = 1;\n');
+  gitAt('init', '-q', '-b', 'work');
+  gitAt('config', 'user.email', 'fixture@example.com');
+  gitAt('config', 'user.name', 'fixture');
+  gitAt('add', '.');
+  gitAt('commit', '-q', '-m', 'init');
+  // The shell of such a session: no root is pinned, and it knows where the session started.
+  const shell = (cwd, ...args) => {
+    const env = { ...process.env, CLAUDE_SESSION_ID: A, CLAUDE_KIT_SESSION_ROOT: root };
+    for (const name of ['CLAUDE_KIT_ROOT', 'CLAUDE_PROJECT_DIR']) delete env[name];
+    return spawnSync(process.execPath, [bin, 'stage', '--no-check', ...args], {
+      cwd,
+      env,
+      encoding: 'utf8',
+    });
+  };
+  const staged = (list) => list.trim().split('\n').filter(Boolean);
+
+  test('the work of the session in the checkout the shell stands in, without a root on the line', () => {
+    // The session guard records the change for the other checkout, as it does for a clone.
+    const send = (event) =>
+      spawnSync(process.execPath, [hook], {
+        input: JSON.stringify({
+          hook_event_name: event,
+          session_id: A,
+          cwd: other,
+          tool_name: 'Write',
+          tool_input: { file_path: far },
+        }),
+        env: { ...process.env, CLAUDE_KIT_ROOT: other },
+        encoding: 'utf8',
+      });
+    assert.equal(send('PreToolUse').status, 0);
+    fs.writeFileSync(far, 'export const far = 2;\n');
+    assert.equal(send('PostToolUse').status, 0);
+    write(A, 'src/main.ts', 'export const main = 1;\n');
+
+    const there = shell(path.join(other, 'src'));
+    assert.equal(there.status, 0, there.stderr);
+    assert.match(there.stdout, /staged 1 file/);
+    assert.deepEqual(staged(gitAt('diff', '--cached', '--name-only')), ['src/far.ts']);
+    assert.deepEqual(staged(git('diff', '--cached', '--name-only')), []);
+    // From outside every checkout, and from below where the session started: its own root.
+    assert.equal(shell(base, '--dry-run').status, 0);
+    assert.deepEqual(staged(git('diff', '--cached', '--name-only')), []);
+    const here = shell(path.join(root, 'src'));
+    assert.equal(here.status, 0, here.stderr);
+    assert.deepEqual(staged(git('diff', '--cached', '--name-only')), ['src/main.ts']);
+  });
+});

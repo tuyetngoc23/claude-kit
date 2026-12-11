@@ -193,6 +193,85 @@ describe('two sessions that wait for each other', () => {
   });
 });
 
+describe('a ring of waits through the queue of another clone', () => {
+  const waitsFor = (owner, other) => {
+    const wait = { for: ticketOf(other).seq, files: [], wide: false, at: Date.now() };
+    const mine = ticketOf(owner);
+    queue.inGate(() => queue.rewrite(mine, { ...mine.data, waits: { [process.pid]: wait } }));
+  };
+  // A ticket as another queue holds it: made at `at`, with a hook that waits for `ahead` there.
+  const far = (owner, seq, at, ahead = null) => {
+    const wait = { for: ahead, files: [], wide: false, at: Date.now() };
+    const waits = ahead ? { [process.pid]: wait } : {};
+    const data = { pid: owner.pid, born: owner.born, sessions: [], at, granted: { at }, waits };
+    return { seq, data };
+  };
+
+  test('the session that came first goes first, seen from either clone', async () => {
+    const { a, b } = await pair();
+    // Here b waits for a file of a. In the other clone b came first, and a waits for b there.
+    waitsFor(b, a);
+    const there = [far(b, 1, 1000), far(a, 2, 2000, 1)];
+    const here = queue.readQueue();
+    assert.equal(lanes.yields(ticketOf(a), ticketOf(b), here), false, 'no ring in this queue');
+    assert.ok(lanes.yields(ticketOf(a), ticketOf(b), here, () => [there]));
+    assert.equal(
+      lanes.yields(there[0], there[1], there, () => [here]),
+      false,
+    );
+    assert.ok(lanes.tryPass(b, want(['src/a.ts']), [judged(a, 'open')], () => [there]).mine);
+  });
+
+  test('without a wait in the other clone a ticket there changes nothing', async () => {
+    const { a, b } = await pair();
+    waitsFor(b, a);
+    const there = [far(b, 1, 1000), far(a, 2, 2000)];
+    const here = queue.readQueue();
+    assert.equal(
+      lanes.yields(ticketOf(a), ticketOf(b), here, () => [there]),
+      false,
+    );
+    assert.ok(lanes.tryPass(b, want(['src/a.ts']), [judged(a, 'open')], () => [there]).blocked);
+  });
+
+  test('a ring inside one queue keeps its own rule, whatever tickets its sessions hold elsewhere', async () => {
+    const { a, b } = await pair();
+    lanes.tryPass(b, want(['src/b.ts']), [judged(a, 'open')]);
+    waitsFor(b, a);
+    waitsFor(a, b);
+    // In the other clone b came long before a, and nobody waits there.
+    const there = [far(b, 1, 1000), far(a, 2, 2000)];
+    const here = queue.readQueue();
+    assert.ok(lanes.yields(ticketOf(b), ticketOf(a), here, () => [there]));
+    assert.equal(
+      lanes.yields(ticketOf(a), ticketOf(b), here, () => [there]),
+      false,
+    );
+  });
+
+  test('three sessions and two queues: only the one that came first of all goes on', () => {
+    const [p1, p2, p3] = [1, 2, 3].map((n) => ({ pid: 9_000_000 + n, born: String(n) }));
+    // p1 waits for p2 and p2 for p3 in one queue, p3 for p1 in the other.
+    const one = [far(p2, 1, 100, 3), far(p1, 2, 300, 1), far(p3, 3, 400)];
+    const two = [far(p1, 1, 200), far(p3, 2, 500, 1)];
+    assert.ok(
+      lanes.yields(one[2], one[0], one, () => [two]),
+      'p2 passes the file of p3',
+    );
+    assert.equal(
+      lanes.yields(one[0], one[1], one, () => [two]),
+      false,
+      'p1 waits for p2',
+    );
+    assert.equal(
+      lanes.yields(two[0], two[1], two, () => [one]),
+      false,
+      'p3 waits for p1',
+    );
+    assert.equal(lanes.yields(one[2], one[0], one), false, 'the ring leaves this queue');
+  });
+});
+
 describe('waitToPass', () => {
   test('passes at once when nothing is in the way, and without a question to git', async () => {
     const { a, b } = await pair();

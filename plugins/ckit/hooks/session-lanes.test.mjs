@@ -758,3 +758,103 @@ describe('side by side: ckit queue', () => {
     assert.deepEqual(atWork(), [b.pid]);
   });
 });
+
+describe('side by side: commands at the same time, and commands the user is asked about', () => {
+  const post = (session, command, id) =>
+    event(session, 'PostToolUse', 'Bash', { command }, { tool_use_id: id });
+  const watchFile = (id) => path.join(QUEUE_DIR, 'watch', `${id}.json`);
+  const asks = (result) => told(result)?.permissionDecision === 'ask';
+  // As if the commands of these calls had started that long ago.
+  const age = (ms, ...ids) => {
+    for (const id of ids) {
+      const noted = JSON.parse(fs.readFileSync(watchFile(id), 'utf8'));
+      fs.writeFileSync(watchFile(id), JSON.stringify({ ...noted, at: noted.at - ms }));
+    }
+  };
+  // A commit nobody asked for is a question for the user; the script behind it may write anything.
+  const ASKED = 'git commit -q -m wip && sed -i s/x/y/ src/a.ts';
+
+  test('a file both commands may have changed is recorded for both, and ckit stage leaves it out', async () => {
+    const { a, b } = await pair();
+    const [first, second] = ['npm run codemod', 'python3 tools/gen.py'];
+    assert.equal(denied(await call(a, bash(a, first, { tool_use_id: 'toolu_j_a' }))), false);
+    assert.equal(denied(await call(b, bash(b, second, { tool_use_id: 'toolu_j_b' }))), false);
+    // Both have run for a minute when the file changes: neither is short beside the other.
+    age(60_000, 'toolu_j_a', 'toolu_j_b');
+    fs.appendFileSync(path.join(root, 'src', 'c.ts'), '// generated\n');
+    const ended = await call(b, post(b, second, 'toolu_j_b'), { script: guard });
+    assert.equal(ended.code, 0, ended.err);
+    assert.equal(
+      context(ended),
+      'session queue: a command of fix-a (aaaaaaaa) ran at the same time as this one, and src/c.ts changed while both ran: which of the two made the change cannot be told, so the file is recorded for both sessions. `ckit stage` leaves it out: name it in your reply, because the user decides who commits it (`git add <file>`).',
+    );
+    const last = await call(a, post(a, first, 'toolu_j_a'), { script: guard });
+    assert.match(
+      context(last),
+      /^session queue: a command of fix-b \(bbbbbbbb\) ran at the same time as this one, and src\/c\.ts changed while both ran/,
+    );
+    assert.deepEqual([readManifest(A), readManifest(B)], [['src/c.ts'], ['src/c.ts']]);
+    const owners = ledger.read('src/c.ts').parts.map((part) => part.by);
+    assert.deepEqual(owners, [[B, A]]);
+    for (const id of [A, B]) assert.equal(ledger.onlyPart('src/c.ts', id).why, 'joint');
+    const args = [bin, 'stage', '--dry-run', '--session', A];
+    const staged = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8' });
+    assert.match(
+      `${staged.stdout}${staged.stderr}`,
+      /left out: src\/c\.ts: a part of it was changed by this session and session bbbbbbbb together/,
+    );
+  });
+
+  test('what a command changed that ran on the yes of the user is recorded', async () => {
+    const { a, b } = await pair();
+    change(a, 'src/a.ts');
+    assert.ok(asks(await call(b, bash(b, ASKED, { tool_use_id: 'toolu_ask_1' }))));
+    assert.ok(fs.existsSync(watchFile('toolu_ask_1')));
+    // The user said yes: the command ran, and a hook of the commit wrote one more file.
+    fs.appendFileSync(path.join(root, 'src', 'a.ts'), '// sed\n');
+    fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'export {};\n');
+    const ended = await call(b, post(b, ASKED, 'toolu_ask_1'), { script: guard });
+    assert.equal(ended.code, 0, ended.err);
+    assert.deepEqual(readManifest(B).sort(), ['src/a.ts', 'src/new.ts']);
+    assert.equal(fs.existsSync(watchFile('toolu_ask_1')), false);
+  });
+
+  test('a session without a place that is asked has its command watched as well', async () => {
+    await pair();
+    const c = await claude(C);
+    const command = 'git commit -q -m wip && python3 tools/gen.py';
+    assert.ok(asks(await call(c, bash(c, command, { tool_use_id: 'toolu_ask_c' }))));
+    assert.equal(ticketOf(c), undefined);
+    fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'export {};\n');
+    const ended = await call(c, post(c, command, 'toolu_ask_c'), { script: guard });
+    assert.equal(ended.code, 0, ended.err);
+    assert.deepEqual(readManifest(C), ['src/new.ts']);
+  });
+
+  test('the watch of a call the user said no to goes at the next call and at the end of the turn', async () => {
+    const { a, b } = await pair();
+    change(a, 'src/a.ts');
+    assert.ok(asks(await call(b, bash(b, ASKED, { tool_use_id: 'toolu_no_1' }))));
+    assert.ok(fs.existsSync(watchFile('toolu_no_1')));
+    // No command ran, so no end of it is ever reported.
+    await call(b, edit(b, 'src/b.ts'));
+    assert.equal(fs.existsSync(watchFile('toolu_no_1')), false);
+    assert.ok(asks(await call(b, bash(b, ASKED, { tool_use_id: 'toolu_no_2' }))));
+    assert.ok(fs.existsSync(watchFile('toolu_no_2')));
+    await call(b, stop(b));
+    assert.equal(fs.existsSync(watchFile('toolu_no_2')), false);
+  });
+
+  test('the sessions beside a command that changed the branch on the yes of the user are told', async () => {
+    const { a, b } = await pair();
+    const command = 'git switch -c feat/side';
+    assert.ok(asks(await call(b, bash(b, command, { tool_use_id: 'toolu_w_1' }))));
+    const ended = await call(b, post(b, command, 'toolu_w_1'), { script: guard });
+    assert.deepEqual([ended.code, ended.out], [0, null]);
+    assert.match(
+      context(await call(a, bash(a, 'git status'))),
+      /session queue: a command of fix-b \(bbbbbbbb\) that changes the branch or the whole working tree ran with the user's yes while this session was at work\. Look at `git status`/,
+    );
+    assert.doesNotMatch(context(await call(a, bash(a, 'git status'))), /ran with the user's yes/);
+  });
+});

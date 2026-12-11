@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { QUEUE_DIR } from './root.mjs';
 import { isAlive } from './scope.mjs';
+import { farQueues } from './session-queue-across.mjs';
 import {
   inGate,
   isMine,
@@ -45,9 +46,51 @@ const waitedFor = (ticket) => liveWaits(ticket).flatMap((wait) => [wait.for, ...
 export const waitsFor = (ticket, mine) =>
   waitsAlone(ticket) || waitedFor(ticket).includes(mine.seq);
 
+const once = (make) => {
+  let made = null;
+  return () => (made ??= make());
+};
+const sameOwner = (a, b) => isMine(a, { pid: b.data.pid, born: b.data.born });
+
+// A ring of waits that leads through the queue of another clone: a session holds files in one
+// clone while its hook waits in another. `lists` are the tickets of the other queues.
+function ringAcross(other, mine, queue, lists) {
+  const here = queue.includes(mine) ? queue : [...queue, mine];
+  const all = [here, ...lists].flatMap((list) => list.map((ticket) => ({ ticket, list })));
+  const ofOwner = (one) => all.filter((entry) => sameOwner(entry.ticket, one));
+  const away = (one) => ofOwner(one).some((entry) => entry.list !== here);
+  // No ring leaves a queue whose sessions hold no ticket in another one.
+  if (!here.some(away)) return false;
+  const first = (one) => Math.min(...ofOwner(one).map((entry) => entry.ticket.data.at ?? 0));
+  // A number orders the tickets of one queue only: between queues the session whose first
+  // ticket is the oldest goes first.
+  const goesFirst = (one, list) => {
+    if (list === here && !away(one) && !away(mine)) return one.seq < mine.seq;
+    const [a, b] = [first(one), first(mine)];
+    return a === b ? one.data.pid < mine.data.pid : a < b;
+  };
+  const seen = new Set();
+  const leadsBack = (ticket, list, crossed) => {
+    const key = `${ticket.data.pid} ${crossed}`;
+    if (seen.has(key) || goesFirst(ticket, list)) return false;
+    seen.add(key);
+    return ofOwner(ticket).some(({ ticket: held, list: where }) => {
+      const far = crossed || where !== here;
+      return waitedFor(held).some((seq) => {
+        const next = where.find((entry) => entry.seq === seq);
+        if (!next) return false;
+        // A ring inside this queue is settled by the numbers of its tickets, not here.
+        if (sameOwner(next, mine)) return far;
+        return Boolean(next.data.granted) && !waitsAlone(next) && leadsBack(next, where, far);
+      });
+    });
+  };
+  return leadsBack(other, here, false);
+}
+
 // True when the turn of `other` cannot end before `mine` goes on, so `mine` passes its files. One
 // that waits to be alone cannot move at all; in a ring of waits for files the oldest goes first.
-export function yields(other, mine, queue = [other]) {
+export function yields(other, mine, queue = [other], far = null) {
   if (waitsAlone(other)) return true;
   const seen = new Set();
   const leadsBack = (ticket) => {
@@ -61,7 +104,8 @@ export function yields(other, mine, queue = [other]) {
       return Boolean(next?.data.granted) && !waitsAlone(next) && leadsBack(next);
     });
   };
-  return leadsBack(other);
+  // `far`: the tickets of the other queues, read only when no ring in this queue was found.
+  return leadsBack(other) || Boolean(far && ringAcross(other, mine, queue, far()));
 }
 
 const others = (queue, mine) =>
@@ -97,7 +141,7 @@ export function settles(note, want) {
 
 // One look inside the gate, so two hooks never both pass for one file. `judged` is what was
 // found out about the other tickets beforehand, where a slow answer holds nobody up.
-export function tryPass(owner, want, judged = []) {
+export function tryPass(owner, want, judged = [], far = null) {
   return inGate(() => {
     const queue = readQueue();
     const mine = queue.find((ticket) => isMine(ticket, owner));
@@ -110,7 +154,7 @@ export function tryPass(owner, want, judged = []) {
       // A turn counts as over only while its ticket is what was judged: its owner may be back.
       const same = seen.ticket.raw === other.raw && seen.ticket.mtimeMs === other.mtimeMs;
       if (!open && !same) return { again: true };
-      if (open && blocks(other, want.claims).length && !yields(other, mine, queue))
+      if (open && blocks(other, want.claims).length && !yields(other, mine, queue, far))
         return { blocked: other };
     }
     return { mine: rewrite(mine, passed(mine, want)) };
@@ -167,7 +211,7 @@ export function dropLeft(owner) {
   setNotes(owner, (mine) => ({ ...mine.data, waits: stillWaiting(mine) }));
 }
 
-function endWait(owner) {
+export function endWait(owner) {
   setNotes(owner, (mine) => {
     if (!mine.data.waits?.[process.pid]) return null;
     const waits = stillWaiting(mine);
@@ -207,11 +251,13 @@ export async function waitToPass(owner, settings, want, { sleep = pause, ask } =
       inWay = judged.filter(
         (entry) => want.wide || (entry.turn.state === 'open' && entry.files.length),
       );
-      const mutual = inWay.filter((entry) => yields(entry.ticket, mine, queue));
+      // One look at the other queues in a round, and none where nothing is in the way.
+      const far = once(farQueues);
+      const mutual = inWay.filter((entry) => yields(entry.ticket, mine, queue, far));
       if (!inWay.length || (!want.wide && mutual.length === inWay.length)) {
         const note = mine.data.blocked;
         const blocked = note && settles(note, want) ? note : null;
-        const result = tryPass(owner, want, judged);
+        const result = tryPass(owner, want, judged, far);
         // `ring`: that session waits for this one through others, not by a wait of its own.
         const yielded = mutual[0] && { ...mutual[0], ring: !waitsFor(mutual[0].ticket, mine) };
         if (result.mine)

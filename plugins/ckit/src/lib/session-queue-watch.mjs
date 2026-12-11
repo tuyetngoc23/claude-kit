@@ -23,6 +23,7 @@ import {
   nestedCheckout,
   readQueue,
   rewrite,
+  turnOf,
 } from './session-queue.mjs';
 
 export const WATCH_DIR = path.join(QUEUE_DIR, 'watch');
@@ -37,10 +38,20 @@ const MAX_COPY_BYTES = 1024 * 1024;
 const MAX_COPIES = 200;
 const MAX_COPIES_BYTES = 16 * 1024 * 1024;
 const STALE_MS = 24 * 3_600_000;
+// A command that took less than SHORT_MS, and less than one part in SHORT_SHARE of what the
+// command of another session beside it has run so far, made its changes itself. See `shares`.
+const SHORT_MS = 10_000;
+const SHORT_SHARE = 10;
+// A watch older than this is of a command that ended without a word, not of one that still runs.
+const RUNNING_MS = 2 * 3_600_000;
+const MAX_NAMES = 300;
 const NOTHING = Object.freeze({ rels: [], touched: [], files: [] });
 
 export const watchFile = (toolUseId) => path.join(WATCH_DIR, `${toolUseId}.json`);
 const copiesDir = (toolUseId) => path.join(WATCH_DIR, toolUseId);
+// What commands that ended first left for the command of this call: the files they share with it.
+const jointFile = (toolUseId) => path.join(WATCH_DIR, `${toolUseId}.joint`);
+const callOf = (name) => name.slice(0, -'.json'.length);
 const sha = (content) => createHash('sha1').update(content).digest('hex');
 
 // The changed and untracked files of the checkout, or null when git gave no usable answer.
@@ -93,14 +104,66 @@ function save(toolUseId, watch) {
   return true;
 }
 
-// Before the command. `seq` is the ticket of the session; a `wide` command gets a mark only,
-// which tells the end of the command that it ran alone. False when nothing could be noted.
-export function openWatch(toolUseId, { sessionId, seq = null, wide = false } = {}) {
+// The words of a command line that may name a file, without quotes and a leading "./".
+export function namesOf(line) {
+  const words = String(line ?? '')
+    .split(/[\s'"`;|&<>(){}=,]+/)
+    .map((word) => word.replace(/^\.\//, ''))
+    .filter((word) => word.length > 2 && word.length < 256 && !word.startsWith('-'));
+  return [...new Set(words)].slice(0, MAX_NAMES);
+}
+
+// True when the line of the watched command names the file: its path, or its name alone.
+const names = (watch, rel) =>
+  (watch.names ?? []).some((name) =>
+    name.includes('/')
+      ? name === rel || name.endsWith(`/${rel}`) || rel.endsWith(`/${name}`)
+      : name === path.posix.basename(rel),
+  );
+
+// Every watch in the folder as [the id of its call, what it noted].
+function allWatches() {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(WATCH_DIR);
+  } catch {
+    return [];
+  }
+  const found = [];
+  for (const name of entries.filter((entry) => entry.endsWith('.json'))) {
+    try {
+      found.push([callOf(name), JSON.parse(fs.readFileSync(path.join(WATCH_DIR, name), 'utf8'))]);
+    } catch {
+      continue;
+    }
+  }
+  return found;
+}
+
+// The watches of commands of other sessions that still run, each with the id of its `call`. A
+// session whose turn is over, or that waits for the user's answer, runs no command.
+function running(self, queue) {
+  const open = [];
+  for (const [call, watch] of allWatches()) {
+    if (watch.id === self.id || !watch.dirty || Date.now() - watch.at > RUNNING_MS) continue;
+    const ticket = queue.find((entry) => entry.seq === watch.seq);
+    const turn = ticket ? turnOf(ticket) : null;
+    if (turn?.state === 'open' && turn.status?.status !== 'waiting') open.push({ ...watch, call });
+  }
+  return open;
+}
+
+// Before the command: `seq` is the session's ticket, `line` the command, `agent` its thread,
+// `asked` that it runs on the user's yes. A `wide` one gets a mark only. False: nothing noted.
+export function openWatch(toolUseId, about = {}) {
+  const { sessionId, seq = null, wide = false, line = '', agent = null } = about;
   if (!WATCH_ID.test(toolUseId ?? '') || !isSessionId(sessionId)) return false;
   fs.mkdirSync(WATCH_DIR, { recursive: true, mode: 0o700 });
   sweep();
-  const watch = { v: 1, id: sessionId, seq, at: Date.now() };
+  const watch = { v: 1, id: sessionId, seq, at: Date.now(), agent };
+  if (about.asked) watch.asked = true;
   if (wide) return save(toolUseId, { ...watch, wide: true });
+  watch.names = namesOf(line);
   if (!IN_GIT) return false;
   const others = activeOthers(sessionId).filter(isSessionId);
   // The lists are measured before the look at the files, so nothing falls between the two.
@@ -217,7 +280,56 @@ function endWide({ seq, id }) {
   });
 }
 
-function compare(toolUseId, watch) {
+// Whose a file is that changed while a command of another session ran too: of the line that
+// names it, else of this command when it was short beside the other, else of both (`shared`).
+function shares(watch, rels, dirtyNow, queue) {
+  const others = running(watch, queue);
+  const shared = new Map();
+  if (!others.length) return { kept: rels, shared };
+  const ranMs = Date.now() - watch.at;
+  const short = (other) => ranMs < SHORT_MS && ranMs * SHORT_SHARE < Date.now() - other.at;
+  const kept = [];
+  for (const rel of rels) {
+    const beside = others.filter((other) =>
+      rel in other.dirty ? differs(rel, other.dirty[rel]) : dirtyNow.has(rel),
+    );
+    const here = names(watch, rel);
+    // Named on the line of the other command alone: that one records the file when it ends.
+    if (!here && beside.some((other) => names(other, rel))) continue;
+    kept.push(rel);
+    const both = beside.filter((other) => here === names(other, rel) && !short(other));
+    if (!both.length) continue;
+    shared.set(rel, [...new Set(both.map((other) => other.id))]);
+    for (const other of both)
+      fs.appendFileSync(jointFile(other.call), `${JSON.stringify({ rel, with: watch.id })}\n`);
+  }
+  return { kept, shared };
+}
+
+// The files that commands which ended first share with the command of this call, each with
+// the sessions of those commands.
+function takeJoint(toolUseId) {
+  const found = new Map();
+  let lines = [];
+  try {
+    lines = fs.readFileSync(jointFile(toolUseId), 'utf8').split('\n').filter(Boolean);
+  } catch {
+    return found;
+  }
+  fs.rmSync(jointFile(toolUseId), { force: true });
+  for (const line of lines) {
+    try {
+      const { rel, with: id } = JSON.parse(line);
+      if (typeof rel !== 'string' || !isSessionId(id)) continue;
+      found.set(rel, [...new Set([...(found.get(rel) ?? []), id])]);
+    } catch {
+      continue;
+    }
+  }
+  return found;
+}
+
+function compare(toolUseId, watch, joined) {
   const now = dirtyFiles();
   if (!now) return NOTHING;
   const changed = [...new Set([...Object.keys(watch.dirty), ...now])].filter((rel) => {
@@ -234,10 +346,19 @@ function compare(toolUseId, watch) {
   const passing = beside.flatMap(({ data }) =>
     Object.entries(data.turn?.times ?? {}).flatMap(([file, at]) => (at >= watch.at ? [file] : [])),
   );
-  const rels = changed.filter(
-    (rel) => !theirs.has(rel) && !passing.some((file) => overlaps(file, rel)),
+  // A file that a command which ended first shares with this one is recorded here as well.
+  const later = changed.filter((rel) => joined.has(rel));
+  const free = changed.filter(
+    (rel) => !joined.has(rel) && !theirs.has(rel) && !passing.some((file) => overlaps(file, rel)),
   );
+  const { kept, shared } = shares(watch, free, new Set(now), queue);
+  const rels = [...kept, ...later];
   if (!rels.length) return NOTHING;
+  // The sessions a file is shared with, and whether this command ended before theirs.
+  const jointOf = (rel) => {
+    if (shared.has(rel)) return { with: shared.get(rel), first: true };
+    return joined.has(rel) ? { with: joined.get(rel), first: false } : null;
+  };
   const own = new Set(readManifest(watch.id));
   const others = activeOthers(watch.id)
     .filter(isSessionId)
@@ -246,7 +367,7 @@ function compare(toolUseId, watch) {
   const files = rels.map((rel) => {
     const kept = rel in watch.copies;
     const copy = kept ? path.join(copiesDir(toolUseId), String(watch.copies[rel])) : null;
-    return { rel, copy, wasDirty: rel in watch.dirty };
+    return { rel, copy, wasDirty: rel in watch.dirty, joint: jointOf(rel) };
   });
   keepBaselines(watch.id, files, copiesDir(toolUseId));
   for (const { rel, copy } of files) {
@@ -259,8 +380,8 @@ function compare(toolUseId, watch) {
   return { rels, touched, files };
 }
 
-// After the command: `rels` are the files it changed, `touched` those that held uncommitted
-// work of another session, `files` what each was (`copy` lasts until `done()`, `wasDirty`).
+// After the command: `rels` it changed, `touched` those with uncommitted work of another
+// session, `files` what each was (`copy` until `done()`, `wasDirty`, `joint`), `wide` its mark.
 export function closeWatch(toolUseId, sessionId) {
   const none = { ...NOTHING, done: () => {} };
   if (!WATCH_ID.test(toolUseId ?? '')) return none;
@@ -273,12 +394,27 @@ export function closeWatch(toolUseId, sessionId) {
     return none;
   }
   fs.rmSync(file, { force: true });
+  const mine = watch.id === sessionId;
   try {
-    if (watch.id === sessionId && !watch.wide) return { ...compare(toolUseId, watch), done };
-    if (watch.id === sessionId) endWide(watch);
+    const joined = takeJoint(toolUseId);
+    if (mine && !watch.wide) return { ...compare(toolUseId, watch, joined), done };
+    if (mine) endWide(watch);
   } catch {
     // What the watch cannot tell is left out: the files the policy read are recorded anyway.
   }
   done();
-  return none;
+  return mine && watch.wide ? { ...none, wide: { asked: Boolean(watch.asked) } } : none;
+}
+
+// Takes away the watches of calls of this session that never came to their end: the user said
+// no to one, or stopped it. `agent`: the thread of those calls; `keep`: the call that runs now.
+export function dropWatches(sessionId, { agent = null, keep = null } = {}) {
+  let dropped = 0;
+  for (const [call, watch] of allWatches()) {
+    if (call === keep || watch.id !== sessionId || (watch.agent ?? null) !== agent) continue;
+    for (const left of [watchFile(call), jointFile(call), copiesDir(call)])
+      fs.rmSync(left, { recursive: true, force: true });
+    dropped++;
+  }
+  return dropped;
 }

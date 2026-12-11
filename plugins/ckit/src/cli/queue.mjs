@@ -1,13 +1,19 @@
 // ckit queue [status] [--json] | release [<session>]
 // Shows which sessions take turns in this directory and why, and takes one out of the queue.
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../lib/config.mjs';
 import { GIT_ROOT, ROOT, sessionIdFromEnv } from '../lib/root.mjs';
+import { heldElsewhere, otherQueues } from '../lib/session-queue-across.mjs';
 import { queueCall } from '../lib/session-queue-call.mjs';
 import {
+  isMine,
   judgeHead,
   labelOf,
   listed,
   liveWaits,
+  ownerOf,
   pendingFiles,
   queueSettings,
   readQueue,
@@ -31,7 +37,9 @@ one waits like that.
   release            take the first session out of the queue, so the next one starts; side by
                      side, the one session at work whose turn is over
   release <session>  take that session out: its name or the first letters of its id, as the
-                     status prints them, or the number of its ticket
+                     status prints them, or the number of its ticket. A session that is not
+                     in the queue of this directory is looked for in the queues of the other
+                     directories, and so is one this session waits for there
 
 Reading the queue changes nothing. Inside a Claude Code session, \`release\` asks you first.
 `;
@@ -102,6 +110,35 @@ function rows(settings) {
   });
 }
 
+// The Claude Code process this command runs in, or null outside a session.
+function caller() {
+  const me = sessionIdFromEnv();
+  const owner = me ? ownerOf(me) : null;
+  return owner?.pid ? owner : null;
+}
+
+// What this session holds in the queues of other directories: a clone it works in as well.
+function elsewhere(owner = caller()) {
+  if (!owner) return [];
+  return heldElsewhere([owner.pid])
+    .filter(({ ticket }) => isMine(ticket, owner))
+    .map(({ root, ticket, queue }) => ({
+      root,
+      number: ticket.seq,
+      holds: Boolean(ticket.data.granted) || queue[0] === ticket,
+      waitsFor: waitOf(ticket, queue),
+    }))
+    .sort((a, b) => a.root.localeCompare(b.root));
+}
+
+function farLine({ root, holds, waitsFor }) {
+  if (!holds) return `  ${root} · waits for a free place`;
+  if (waitsFor?.alone)
+    return `  ${root} · works there · waits to be alone, for ${waitsFor.session}`;
+  if (!waitsFor) return `  ${root} · works there`;
+  return `  ${root} · works there · waits for ${listed(waitsFor.files)} of ${waitsFor.session}`;
+}
+
 function rule(settings) {
   if (!settings.enabled) return 'off (sessionQueue.enabled or CLAUDE_KIT_SESSION_QUEUE)';
   const { lanes } = settings;
@@ -129,9 +166,11 @@ function sideLine(row, who, mode) {
 
 function status(settings, json) {
   const tickets = rows(settings);
+  const far = elsewhere();
   if (json) {
     const head = { root: ROOT, enabled: settings.enabled, release: settings.release };
-    say(JSON.stringify({ ...head, sideBySide: settings.lanes, tickets }, null, 2));
+    const body = { ...head, sideBySide: settings.lanes, tickets };
+    say(JSON.stringify(far.length ? { ...body, elsewhere: far } : body, null, 2));
     return 0;
   }
   say(`session queue of ${ROOT}: ${rule(settings)}`);
@@ -148,6 +187,8 @@ function status(settings, json) {
       : `in the queue for ${span(Date.now() - row.since)}`;
     say(`  ${row.place}  ${who} · ${mode} · ${row.why} · ${time}`);
   }
+  if (far.length) say('this session in other directories:');
+  far.forEach((row) => say(farLine(row)));
   return 0;
 }
 
@@ -161,13 +202,15 @@ function byName(tickets, word) {
 }
 
 // Without a word: the first ticket, or side by side the one session at work whose turn is over.
-function find(tickets, word, settings) {
+// `far`: the queue of another directory, where the number of a ticket names nobody.
+function find(tickets, word, settings, far = false) {
   if (word) {
     // A label pasted from the status ends in the start of the id: that part names the session.
     const id = /\(([0-9a-f]{8})\)$/.exec(word)?.[1] ?? word;
     const found = tickets.filter(
       (ticket) =>
-        String(ticket.seq) === id || ticket.data.sessions.some((session) => session.startsWith(id)),
+        (!far && String(ticket.seq) === id) ||
+        ticket.data.sessions.some((session) => session.startsWith(id)),
     );
     return found.length ? found : byName(tickets, word);
   }
@@ -176,13 +219,81 @@ function find(tickets, word, settings) {
   return atWork.filter((ticket) => turnOf(ticket).state !== 'open');
 }
 
+// Whether the ticket `mine` waits for `target`: for its files, to be alone, or for a place.
+function awaits(mine, target) {
+  if (!mine || mine === target) return false;
+  const [wait] = liveWaits(mine);
+  if ([wait?.for, ...(wait?.also ?? [])].includes(target.seq)) return true;
+  return !mine.data.granted && Boolean(target.data.granted);
+}
+
+// The other directories in whose queue the word names a session, each with what was found
+// and whether this session waits there for the one session found.
+function farFits(word, settings, owner) {
+  return otherQueues()
+    .filter(({ root }) => root && fs.existsSync(root))
+    .map(({ root, tickets }) => {
+      const queue = readQueue(tickets);
+      const found = find(queue, word, settings, true);
+      const mine = owner && queue.find((ticket) => isMine(ticket, owner));
+      return { root, found, awaited: found.length === 1 && awaits(mine, found[0]) };
+    })
+    .filter(({ found }) => found.length)
+    .sort((a, b) => a.root.localeCompare(b.root));
+}
+
+// The same command for the queue of another directory, which says what it did there.
+function letGoAt(root, word, why) {
+  say(`${why}: the queue of ${root}.`);
+  const bin = fileURLToPath(new URL('../../bin/ckit', import.meta.url));
+  const env = { ...process.env, CLAUDE_KIT_ROOT: root, CLAUDE_KIT_QUEUE_HERE: '1' };
+  const run = spawnSync(process.execPath, [bin, 'queue', 'release', word], {
+    stdio: 'inherit',
+    env,
+  });
+  return run.status ?? 1;
+}
+
+// Null to go on in this directory, else the exit code of what was done about another one.
+function elsewhereFirst(word, tickets, found, settings) {
+  if (!word || process.env.CLAUDE_KIT_QUEUE_HERE) return null;
+  const owner = caller();
+  const far = farFits(word, settings, owner);
+  const mine = owner && tickets.find((ticket) => isMine(ticket, owner));
+  const here = found.length === 1 && awaits(mine, found[0]);
+  const awaited = far.filter((fit) => fit.awaited);
+  if (!here && awaited.length === 1)
+    return letGoAt(awaited[0].root, word, `This session waits for "${word}" in another directory`);
+  if (found.length) return null;
+  if (far.length === 1)
+    return letGoAt(far[0].root, word, `"${word}" is in the queue of another directory`);
+  if (!far.length) return null;
+  const roots = far.map((fit) => fit.root).join(', ');
+  fail(
+    `"${word}" is in the queue of ${far.length} other directories (${roots}) and not in this one: run the command in the one you mean, \`cd <directory> && ckit queue release ${word}\``,
+  );
+  return 1;
+}
+
+// The other directories that still have the session in their queue, as a line for the user.
+function alsoIn(word, settings) {
+  if (!word || process.env.CLAUDE_KIT_QUEUE_HERE) return;
+  const roots = farFits(word, settings, null).map((fit) => fit.root);
+  if (roots.length)
+    say(
+      `It is still in the queue of ${roots.join(', ')}: \`cd <directory> && ckit queue release ${word}\` takes it out there.`,
+    );
+}
+
 function letGo(word, settings) {
   const tickets = readQueue();
+  const found = find(tickets, word, settings);
+  const far = elsewhereFirst(word, tickets, found, settings);
+  if (far !== null) return far;
   if (!tickets.length) {
     fail('nobody is in the queue of this directory');
     return 1;
   }
-  const found = find(tickets, word, settings);
   if (!word && found.length !== 1) {
     const names = tickets.filter((ticket) => ticket.data.granted).map((ticket) => labelOf(ticket));
     const pair = names.length === 2;
@@ -229,6 +340,7 @@ function letGo(word, settings) {
   const rest = readQueue();
   const more = rest.length > 1 ? `, ${plural(rest.length - 1, 'session')} behind it` : '';
   say(rest.length ? `Next: ${labelOf(rest[0])}${more}.` : 'The queue is empty.');
+  alsoIn(word, settings);
   return 0;
 }
 

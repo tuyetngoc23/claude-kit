@@ -1,8 +1,24 @@
 // Run: node --test src/lib/stage-call.test.mjs
 import assert from 'node:assert/strict';
-import { describe, test } from 'node:test';
-import { ROOT } from './root.mjs';
-import { STAGE_CHANGE, stageCall, stageVerdict } from './stage-call.mjs';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, describe, test } from 'node:test';
+
+// `repo` is where a session starts, `clone` another checkout it works in.
+const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ckit-stage-call-')));
+const home = path.join(base, 'repo');
+const clone = path.join(base, 'clone');
+const scratch = path.join(base, 'scratch');
+for (const dir of [path.join(home, 'src'), path.join(clone, 'src'), scratch])
+  fs.mkdirSync(dir, { recursive: true });
+for (const dir of [home, clone]) spawnSync('git', ['init', '-q', dir]);
+// The notes of the machine about the shells of its sessions stay out of these tests.
+process.env.CLAUDE_KIT_STATE_DIR = path.join(base, 'state');
+const { ROOT } = await import('./root.mjs');
+const { STAGE_CHANGE, stageCall, stageVerdict } = await import('./stage-call.mjs');
+after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 const words = (...texts) => texts.map((text) => ({ text }));
 const ALLOW = { decision: 'allow', reason: '' };
@@ -127,5 +143,112 @@ describe('STAGE_CHANGE', () => {
       'ckit verify # before the stage',
     ])
       assert.ok(!STAGE_CHANGE.test(line), line);
+  });
+});
+
+describe('where ckit stage is judged', () => {
+  const url = new URL('./stage-call.mjs', import.meta.url).href;
+  // Every case is a line as the policy knows it: its words and the folders it stands in.
+  const code = `const { stageCall, stageVerdict } = await import(${JSON.stringify(url)});
+    const answers = JSON.parse(process.argv[1]).map(({ words = ['ckit', 'stage'], dirs, lost }) => {
+      const calls = [];
+      const gitRules = (call) => (calls.push(call), { decision: 'allow', reason: '' });
+      const argv = words.map((text) => ({ text, dynamic: text.includes('$') }));
+      const state = { git: 'working-branches', gitRules, env: [], scoped: [], argv, places: dirs, lost };
+      const verdict = stageVerdict(stageCall([]), state);
+      const [call] = calls;
+      return { cwds: call?.cwds ?? null, lost: call?.lost ?? null, said: verdict?.decision ?? null, reason: verdict?.reason ?? '' };
+    });
+    console.log(JSON.stringify(answers));`;
+  const PID = 4_200_002;
+  // `at` is the root of the hook, `from` where the session started when the hook judges the
+  // call for another clone, `follows` what the session start noted about the shell.
+  const judge = (cases, { at = home, from = '', follows = false } = {}) => {
+    const note = path.join(base, 'state', 'shells', `${PID}.json`);
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, JSON.stringify({ follows }));
+    const env = { ...process.env, HOME: base, CLAUDE_KIT_ROOT: at, CLAUDE_KIT_AWAY_FROM: from };
+    const args = ['--input-type=module', '-e', code, JSON.stringify(cases)];
+    const run = spawnSync(process.execPath, args, {
+      encoding: 'utf8',
+      env: { ...env, CLAUDE_PID: String(PID) },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout);
+  };
+  const inClone = path.join(clone, 'src');
+  const prefix = (value) => [`CLAUDE_KIT_ROOT=${value}`, 'ckit', 'stage'];
+
+  test('a shell with a pinned root: where the session started, whatever the line says', () => {
+    const answers = judge([
+      { dirs: [home] },
+      { dirs: [inClone] },
+      { words: prefix(clone), dirs: [home] },
+    ]);
+    assert.deepEqual(
+      answers.map((answer) => answer.cwds),
+      [[home], [home], [home]],
+    );
+  });
+
+  test('a shell that follows: the checkout the line stands in, or the root the line sets', () => {
+    const cases = [
+      { dirs: [home] },
+      { dirs: [inClone] },
+      { dirs: [scratch] },
+      { dirs: [home, inClone] },
+      { words: prefix(clone), dirs: [home] },
+      { words: prefix('$PWD'), dirs: [inClone] },
+      { words: ['env', 'CLAUDE_KIT_ROOT=~/clone', 'ckit', 'stage'], dirs: [home] },
+      { words: prefix('${HOME}/clone/src'), dirs: [home] },
+    ];
+    const answers = judge(cases, { follows: true });
+    assert.deepEqual(
+      answers.map((answer) => answer.cwds),
+      [[home], [clone], [home], [home, clone], [clone], [clone], [clone], [clone]],
+    );
+    assert.deepEqual(
+      answers.map((answer) => answer.said),
+      cases.map(() => null),
+    );
+  });
+
+  test('a shell that follows: a folder the line lost, and a root nobody can read', () => {
+    const [lost, unread] = judge(
+      [
+        { dirs: [inClone], lost: 'cd $WHERE' },
+        { words: prefix('$WHERE'), dirs: [home] },
+      ],
+      { follows: true },
+    );
+    assert.deepEqual([lost.cwds, lost.lost], [[clone], 'cd $WHERE']);
+    assert.deepEqual([unread.cwds, unread.said], [null, 'deny']);
+    assert.match(
+      unread.reason,
+      /^ckit stage: ckit cannot tell which checkout CLAUDE_KIT_ROOT names/,
+    );
+  });
+
+  test('judged for another clone: only a call that runs in that clone', () => {
+    const cases = [
+      { dirs: [home] },
+      { dirs: [inClone] },
+      { dirs: [home, inClone] },
+      { words: prefix('$PWD'), dirs: [inClone] },
+      { words: prefix(home), dirs: [inClone] },
+      { words: prefix('$WHERE'), dirs: [inClone] },
+    ];
+    const cwds = (options) =>
+      judge(cases, { at: clone, from: home, ...options }).map((answer) => answer.cwds);
+    assert.deepEqual(cwds({ follows: true }), [null, [clone], [clone], [clone], null, null]);
+    // With a pinned root only a line that sets the clone as its root runs there.
+    assert.deepEqual(cwds({ follows: false }), [null, null, null, [clone], null, null]);
+    const said = judge(cases, { at: clone, from: home, follows: true }).map(
+      (answer) => answer.said,
+    );
+    assert.deepEqual(
+      said,
+      cases.map(() => null),
+    );
   });
 });

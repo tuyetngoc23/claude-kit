@@ -2,7 +2,7 @@
 //   Where the time of Claude Code sessions went, read from their transcripts.
 import path from 'node:path';
 import { defaultConfigDir } from '../lib/model-presets.mjs';
-import { ROOT, sessionIdFromEnv } from '../lib/root.mjs';
+import { SESSION_ROOT, sessionIdFromEnv } from '../lib/root.mjs';
 import { agentRows, agentRun, analyze, STALLED_MS, summarize } from '../lib/timing.mjs';
 import { agentsOf, headOf, listTranscripts, readEvents } from '../lib/transcript.mjs';
 import { count, dateOf, join, row, sessionsHere, share, short, Stop } from './report.mjs';
@@ -77,7 +77,8 @@ function select(options, configDir) {
   if (current) return [current];
   const found = ofThisDirectory(all, { ...options, last: options.last ?? (ranged ? null : 1) });
   if (found.length) return found;
-  throw new Stop(`no session of ${ROOT}${ranged ? ' in that range' : ''} under ${configDir}`, 1);
+  const where = `${SESSION_ROOT}${ranged ? ' in that range' : ''}`;
+  throw new Stop(`no session of ${where} under ${configDir}`, 1);
 }
 
 function byId(id, all, configDir) {
@@ -138,7 +139,7 @@ function heading(sessions) {
   const [first] = sessions;
   const last = sessions.at(-1);
   const active = sessions.filter((session) => session.requests.length);
-  if (!active.length) return `ckit timing: ${count(sessions.length, 'session')} of ${ROOT}`;
+  if (!active.length) return `ckit timing: ${count(sessions.length, 'session')} of ${SESSION_ROOT}`;
   const from = stamp(Math.min(...active.map((session) => session.start)));
   const to = stamp(Math.max(...active.map((session) => session.end)));
   if (sessions.length > 1) return `ckit timing: ${sessions.length} sessions · ${from} to ${to}`;

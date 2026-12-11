@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DRAFT_PUT } from './draft-call.mjs';
-import { canonical, ROOT } from './root.mjs';
+import { AWAY, canonical, ROOT, rootInShell, SESSION_ROOT, shellFollows } from './root.mjs';
 import { nestedCheckout } from './session-queue.mjs';
 import { parseShell } from './shell.mjs';
 import { commandHead, commandReads, writesFile } from './timing.mjs';
@@ -31,12 +31,19 @@ const TO_EACH = new Set(['mv', 'rm', 'rmdir', 'mkdir', 'touch', 'tee', 'truncate
 const TARGET_FLAG = /^(-[a-zA-Z]*t|--target-directory)$/;
 const GIT_VALUE = /^(-c|--namespace|--config-env|--super-prefix|--attr-source)$/;
 
-// What the shell of a session holds from the start: ckit pins its root there.
-const SHELL_NAMES = [
+// What the shell of a session holds from the start: the root ckit pinned there, or, in a shell
+// that follows the checkout it stands in, the directory the session started in.
+const shellNames = () => [
   ['HOME', HOME],
-  ['CLAUDE_KIT_ROOT', ROOT],
-  ['CLAUDE_PROJECT_DIR', process.env.CLAUDE_PROJECT_DIR || ROOT],
+  [shellFollows() ? 'CLAUDE_KIT_SESSION_ROOT' : 'CLAUDE_KIT_ROOT', SESSION_ROOT],
+  ['CLAUDE_PROJECT_DIR', process.env.CLAUDE_PROJECT_DIR || SESSION_ROOT],
 ];
+const shellRoots = new Map();
+// The root ckit takes in a shell that follows, for a line that stands in `dir`.
+function shellRoot(dir) {
+  if (!shellRoots.has(dir)) shellRoots.set(dir, rootInShell(SESSION_ROOT, dir));
+  return shellRoots.get(dir);
+}
 const usesOf = (text) => [...text.matchAll(NAME_ANY)].map((use) => use[1]);
 
 const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -150,7 +157,7 @@ export function walkLine(command, { cwd = ROOT, also } = {}) {
     also,
     dirs: [start],
     seen: new Set([start]),
-    vars: new Map(SHELL_NAMES),
+    vars: new Map(shellNames()),
     // Names whose value was made here, or from a path of this checkout: they may point into it.
     tainted: new Set(),
     // Where the line stands instead when a `cd` in a chain of `&&` did not run.
@@ -346,15 +353,20 @@ function runs(cmd, line, ctx) {
   if (program === 'git') {
     if (!look && !allAway(gitDirs(ctx))) return 'git';
   } else if (ckitWords(program, args)) {
-    // ckit works on the root pinned in the shell of the session, wherever the line stands,
-    // unless the line sets another root for it.
+    // ckit works on the root the line sets for it, else on the one pinned in the shell of the
+    // session, else, in a shell that follows, on the checkout of the folder the line stands in.
     const [sub = '', action] = ckitWords(program, args).filter((word) => !word.startsWith('-'));
     const set = before.find((word) => /^CLAUDE_KIT_ROOT=/.test(word.text));
-    const root = set ? valueOf(set, reader) : ctx.known('CLAUDE_KIT_ROOT');
-    const pinned = root !== null && path.isAbsolute(root) && away(root);
+    const named = set || line.vars.has('CLAUDE_KIT_ROOT');
+    const roots = named
+      ? [set ? valueOf(set, reader) : ctx.known('CLAUDE_KIT_ROOT')]
+      : (ctx.dirs ?? [null]).map((dir) => dir && shellRoot(dir));
+    const pinned = roots.every((root) => root !== null && path.isAbsolute(root) && away(root));
     const put = sub === 'draft' && action === 'put';
     if (put) line.puts++;
-    if ((!look || put) && !(out && (pinned || /^(guard|serve)$/.test(sub)))) return 'ckit';
+    // A pinned shell keeps the rule it had: such a line counts here unless it also stands away.
+    const gone = /^(guard|serve)$/.test(sub) ? out : pinned && (out || AWAY || shellFollows());
+    if ((!look || put) && !gone) return 'ckit';
   } else if (!look && !out && !writesAway(program, tail, reader)) return 'here';
   return !look && out && namesHere(cmd, line, ctx) ? 'names a path here' : null;
 }
