@@ -323,4 +323,15 @@ describe('a machine that gives its own verdict on memory, as macOS does', () => 
       assert.equal(SUMMARY.exec(out)?.[1], '0');
     },
   );
+
+  test('a build that is killed there is not run again: nothing capped it', () => {
+    const machine = world('verdict-killed');
+    machine.setMemory({ availableMB: 9000, swap: false });
+    machine.setVerdict('normal');
+    const run = machine.guard('run', '--label', 'build', '--', 'sh', '-c', 'kill -KILL $$');
+    assert.equal(run.status, 137, `${run.stdout}${run.stderr}`);
+    assert.equal(run.stdout.match(/memory-guard: build started /g)?.length, 1, run.stdout);
+    assert.equal(SUMMARY.exec(run.stdout)?.[1], '137');
+    assert.doesNotMatch(run.stdout, /runs once more|exceeded its cap/);
+  });
 });

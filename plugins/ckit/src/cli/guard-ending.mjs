@@ -1,5 +1,6 @@
-// How a run under the memory guard ended, and the lines that tell its caller.
-import { isTestLabel, killedAt, reachedCap, WHY } from '../lib/grant.mjs';
+// How a run under the memory guard ended, whether the job then runs once more, and the lines
+// that tell its caller.
+import { isTestLabel, killedAt, reachedCap, STEP_MB, WHY } from '../lib/grant.mjs';
 import { formatMB } from '../lib/memory.mjs';
 import { forgetShed, readShed } from '../lib/queue.mjs';
 import { oomdKilled, oomKilled } from '../lib/scope.mjs';
@@ -87,9 +88,46 @@ export function finish({ label }, budget, outcome) {
     console.log(
       `memory-guard: ${label} ${outcome.memory.text}. Run it again before trusting a failure by timeout.`,
     );
-  else if (outcome.exceeded)
-    console.log(
-      `memory-guard: the job exceeded its cap and was killed. Rerun with --cap <MB> above ${formatMB(Math.max(outcome.peakMB, budget.capMB))} only if status shows room; otherwise narrow the job.`,
-    );
+  else if (outcome.exceeded) {
+    const above = formatMB(Math.max(outcome.peakMB, budget.capMB));
+    // A cap that somebody set is theirs to change: the caller is told where it was set.
+    const advice = budget.capFrom
+      ? `The cap of ${formatMB(budget.capMB)} comes from ${budget.capFrom}, and the guard never raises a cap that somebody set. Leave it out to let the guard choose the cap, or set it above ${above} only if status shows room; otherwise narrow the job.`
+      : `Rerun with --cap <MB> above ${above} only if status shows room; otherwise narrow the job.`;
+    console.log(`memory-guard: the job exceeded its cap and was killed. ${advice}`);
+  }
   return exitCode;
+}
+
+// One call of `ckit guard run`: the job runs, and once more where a run was stopped for memory
+// or killed at a cap the guard chose. The steps come in as functions, so each rule runs in a test.
+export async function runs(job, { again, waitMs }, steps) {
+  let left = again;
+  let waitLeftMs = waitMs;
+  let killedAtMB = null;
+  let stopped = null;
+  for (;;) {
+    const budget = steps.budget(killedAtMB);
+    const waited = await steps.wait(budget, waitLeftMs);
+    // Without another run the one that was stopped is the last, and its line says what happened.
+    if (!waited.ok) return stopped ? finish(job, stopped.budget, stopped.outcome) : EX_TEMPFAIL;
+    waitLeftMs -= waited.ms;
+    const outcome = await steps.run(budget);
+    const more = left > 0 && waitLeftMs > 0;
+    // A cap is raised once in a call: a job that only grows is over after its second run.
+    const mayRaise = more && outcome.exceeded && !budget.capFrom && killedAtMB === null;
+    const raisedMB = mayRaise ? steps.budget(budget.capMB).capMB : 0;
+    const raised = raisedMB - budget.capMB >= STEP_MB;
+    if (!more || !(outcome.memory || raised)) return finish(job, budget, outcome);
+    left--;
+    stopped = { budget, outcome };
+    if (raised) killedAtMB = budget.capMB;
+    const after = `${outcome.seconds}s after its start`;
+    console.log(
+      raised
+        ? `memory-guard: ${job.label} was killed by the kernel at its cap of ${formatMB(budget.capMB)}, ${after}. The guard chose that cap. It waits for memory and runs once more, with a cap of ${formatMB(raisedMB)}; the output above belongs to the run that was killed.`
+        : `memory-guard: ${job.label} ${outcome.memory.text}, ${after}. It waits for memory and runs once more; the output above belongs to the run that stopped.`,
+    );
+    await steps.free(raised);
+  }
 }

@@ -1,5 +1,5 @@
-// One job under the memory guard: wait until it fits, start it with a grant, follow it with the
-// governor, and run it once more when it had to stop for lack of memory.
+// One job under the memory guard: wait until it fits, start it with a grant and follow it with
+// the governor. Whether it then runs once more is decided by `runs` in guard-ending.mjs.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,6 +21,7 @@ import { idleWatch } from '../lib/idle.mjs';
 import { onPath } from '../lib/installs.mjs';
 import { forgetJob, guardJobs, noteJob, plainJobs } from '../lib/jobs.mjs';
 import {
+  budgetKey,
   configuredBudget,
   floorOf,
   formatMB,
@@ -64,7 +65,7 @@ import {
   unitName,
   writeGrant,
 } from '../lib/scope.mjs';
-import { blockedStop, ending, EX_TEMPFAIL, finish, shedStop, starved } from './guard-ending.mjs';
+import { blockedStop, ending, runs, shedStop, starved } from './guard-ending.mjs';
 
 const POLL_MS = 1000;
 const WAIT_POLL_MS = 5000;
@@ -81,6 +82,9 @@ const WARM_MS = 60_000;
 const YIELD_LOOK_MS = 5000;
 const ORPHAN_LOOK_MS = 5000;
 const UNLOAD_WAIT_MS = 3000;
+// The journal is asked about a run from up to two seconds before its start, and a job's runs
+// share a unit name: this far apart, the kernel's kill of one run is not read as the next one's.
+const APART_MS = 2000;
 const DRAIN_MS = 1500;
 const DRAINED_MB = 32;
 const PLAIN_JOBS_FOR_MS = 2000;
@@ -116,6 +120,7 @@ export async function runJob(opts, usage) {
     unit: scoped ? unitName(session8, label, process.pid) : `plain-${process.pid}`,
     settings: config.memoryGuard ?? {},
     configured: configuredBudget(config, label),
+    capKey: budgetKey(config, label),
     floorMB: floorOf(config),
     command: commandKey(argv),
     waitSeconds: opts.wait ?? DEFAULT_WAIT_S,
@@ -131,41 +136,46 @@ export async function runJob(opts, usage) {
       releaseLock();
       process.exit(128 + SIGNALS[name]);
     });
-  let again = isBatch(label) ? Math.max(0, Number(job.settings.requeue ?? 1) || 0) : 0;
-  let waitLeftMs = job.waitSeconds * 1000;
-  let stopped = null;
-  for (;;) {
-    const budget = budgetFor(job);
-    const waited = await waitForMemory(job, budget, queue, waitLeftMs);
-    // Without another run the one that was stopped is the last, and its line says what happened.
-    if (!waited.ok) return stopped ? finish(job, stopped.budget, stopped.outcome) : EX_TEMPFAIL;
-    waitLeftMs -= waited.ms;
-    const outcome = await attempt(job, budget, queue, live);
-    if (!outcome.memory || again <= 0 || waitLeftMs <= 0) return finish(job, budget, outcome);
-    again--;
-    stopped = { budget, outcome };
-    console.log(
-      `memory-guard: ${label} ${outcome.memory.text}, ${outcome.seconds}s after its start. It waits for memory and runs once more; the output above belongs to the run that stopped.`,
-    );
-    // The unit of a run that was just stopped keeps its name for a moment, and one that ended as
-    // failed keeps it until systemd is told to forget it.
-    if (scoped) {
-      await until(() => !isLoaded(job.unit), UNLOAD_WAIT_MS);
-      if (isLoaded(job.unit)) forgetUnit(job.unit);
-    }
-  }
+  const again = isBatch(label) ? Math.max(0, Number(job.settings.requeue ?? 1) || 0) : 0;
+  return runs(
+    job,
+    { again, waitMs: job.waitSeconds * 1000 },
+    {
+      budget: (killedAtMB) => budgetFor(job, killedAtMB),
+      wait: (budget, leftMs) => waitForMemory(job, budget, queue, leftMs),
+      run: (budget) => attempt(job, budget, queue, live),
+      free: (killedAtCap) => freeUnit(job, killedAtCap),
+    },
+  );
 }
 
-// Read again for every run: a run that was held at its grant has raised what the next one asks for.
-function budgetFor({ label, opts, configured, settings, floorMB, command }) {
+// Read again for every run: a run that was held at its grant has raised what the next one asks
+// for, and one the kernel killed at the cap `killedAtMB` is followed by a run above that cap.
+function budgetFor({ label, opts, configured, capKey, settings, floorMB, command }, killedAtMB) {
   const overrides = {
     reserve: opts.reserve ?? configured.reserve,
     cap: opts.cap ?? configured.cap,
     floorMB,
     mode: settings.reserve,
     legacyPeakMB: legacyPeak(label),
+    killedAtMB,
   };
-  return budgetOf(label, overrides, readUse(label, command), readMemory().totalMB);
+  const set = opts.cap != null ? '--cap' : `memoryGuard.budgets.${capKey}.cap`;
+  return {
+    ...budgetOf(label, overrides, readUse(label, command), readMemory().totalMB),
+    // Where a cap was set by somebody. The guard chose every other cap, and may raise it.
+    capFrom: overrides.cap != null ? set : null,
+  };
+}
+
+// The unit of a run that was just stopped keeps its name for a moment, and one that ended as
+// failed keeps it until systemd is told to forget it.
+async function freeUnit({ scoped, unit }, killedAtCap) {
+  if (!scoped) return;
+  const from = Date.now();
+  await until(() => !isLoaded(unit), UNLOAD_WAIT_MS);
+  if (isLoaded(unit)) forgetUnit(unit);
+  if (killedAtCap) await sleep(Math.max(0, APART_MS - (Date.now() - from)));
 }
 
 async function attempt(job, budget, queue, live) {
@@ -237,9 +247,9 @@ async function attempt(job, budget, queue, live) {
   const watched = await watch({ job, budget, queue, child, dir, exited, idleOf, live });
   const { result, stats, state } = watched;
   dir = watched.dir;
-  // A job the guard stopped is still being taken apart: what it holds in that moment is no
-  // leftover, and the summary would show memory as gone that is back a moment later.
-  if (dir && stats.memory)
+  // A job that was stopped or killed is still being taken apart: what it holds in that moment
+  // is no leftover, and the summary would show memory as gone that is back a moment later.
+  if (dir && (stats.memory || result.signal === 'SIGKILL'))
     await until(() => !(readMB(dir, 'memory.current') > DRAINED_MB), DRAIN_MS);
   const heldMB = dir ? (readMB(dir, 'memory.current') ?? 0) : 0;
   let killed = 0;

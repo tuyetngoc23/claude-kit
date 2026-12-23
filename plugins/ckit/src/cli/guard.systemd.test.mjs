@@ -76,9 +76,9 @@ function world(name, memoryGuard = {}) {
     CLAUDE_SESSION_ID: '',
     CLAUDE_CODE_SESSION_ID: 'cccccccc-1111-2222',
   });
-  const setMemory = ({ availableMB, swapFreeMB = 0 }) => {
+  const setMemory = ({ availableMB, swapFreeMB = 0, totalMB = 16000 }) => {
     const kb = (mb) => `${mb * 1024} kB`;
-    const text = `MemTotal: ${kb(16000)}\nMemAvailable: ${kb(availableMB)}\nSwapTotal: ${kb(2000)}\nSwapFree: ${kb(swapFreeMB)}\n`;
+    const text = `MemTotal: ${kb(totalMB)}\nMemAvailable: ${kb(availableMB)}\nSwapTotal: ${kb(2000)}\nSwapFree: ${kb(swapFreeMB)}\n`;
     fs.writeFileSync(`${meminfo}.tmp`, text);
     fs.renameSync(`${meminfo}.tmp`, meminfo);
   };
@@ -216,8 +216,86 @@ describe('jobs in real scopes', { skip }, () => {
       run.out(),
       /memory-guard: install exit 137 in \d+s · peak \S+ \(cap 256M\) · granted 256M/,
     );
-    assert.match(run.out(), /memory-guard: the job exceeded its cap and was killed/);
+    assert.match(
+      run.out(),
+      /memory-guard: the job exceeded its cap and was killed\. The cap of 256M comes from --cap, and the guard never raises a cap that somebody set\./,
+    );
+    assert.match(run.out(), / · held at exit 0M · /);
     assert.doesNotMatch(run.out(), /was stopped|did not fail/);
+    assert.equal(units(), '');
+  });
+
+  test('a cap that somebody set is a hard limit: a test run killed at it is not run again', async () => {
+    const byFlag = world('cap-flag');
+    const byConfig = world('cap-config', { budgets: { verify: { cap: 256 } } });
+    const cases = [
+      [byFlag, ['--label', 'tests', '--cap', '256'], '--cap'],
+      [byConfig, ['--label', 'verify-tests'], 'memoryGuard.budgets.verify.cap'],
+    ];
+    for (const [machine, flags, from] of cases) {
+      machine.go();
+      const run = machine.start(
+        'run',
+        ...flags,
+        '--reserve',
+        '128',
+        '--wait',
+        '60',
+        '--',
+        ...machine.job(400, 1500),
+      );
+      assert.equal(await run.exit, 137, run.out());
+      assert.equal(run.out().match(/ started · granted 128M \(cap 256M\)/g)?.length, 1, run.out());
+      assert.ok(run.out().includes(`The cap of 256M comes from ${from}, and the guard never`));
+      assert.doesNotMatch(run.out(), /runs once more/);
+      // A kill at the cap is no measurement: the next run asks for what this one asked for.
+      assert.match(machine.status(), /^peaks: none measured yet$/m);
+    }
+    assert.equal(units(), '');
+  });
+
+  test('a test run killed at a cap the guard chose runs once more with a higher cap', async () => {
+    // On a machine of 600M the guard has no higher cap to choose. Then the machine grows.
+    const machine = world('raised', { floorMB: 0 });
+    machine.setMemory({ availableMB: 9000, totalMB: 600 });
+    const run = machine.start(
+      'run',
+      '--label',
+      'tests',
+      '--reserve',
+      '128',
+      '--wait',
+      '60',
+      '--',
+      ...machine.job(700, 500),
+    );
+    await run.saw(/tests started · granted 128M \(cap 600M\)/);
+    machine.setMemory({ availableMB: 9000 });
+    machine.go();
+    await run.saw(
+      /tests was killed by the kernel at its cap of 600M, \d+s after its start\. The guard chose that cap\. It waits for memory and runs once more, with a cap of 3\.5G; the output above belongs to the run that was killed\./,
+    );
+    assert.equal(await run.exit, 0, run.out());
+    // The run after the kill starts with as much as the old cap, in a scope of the same name.
+    const starts = [
+      ...run.out().matchAll(/tests started · granted (\d+)M \(cap (\S+)\) · .* scope (\S+)/g),
+    ];
+    assert.deepEqual(
+      starts.map((match) => [match[1], match[2]]),
+      [
+        ['128', '600M'],
+        ['600', '3.5G'],
+      ],
+    );
+    assert.equal(starts[0][3], starts[1][3]);
+    assert.equal(run.out().match(/memory-guard: tests exit /g).length, 1);
+    assert.match(
+      run.out(),
+      /memory-guard: tests exit 0 in \d+s · peak \d+M \(cap 3\.5G\) · granted \S+ · held at exit 0M · /,
+    );
+    assert.doesNotMatch(run.out(), /exceeded its cap/);
+    // Only the run that came through counts as a measurement.
+    assert.match(machine.status(), /^peaks: tests \d+M /m);
     assert.equal(units(), '');
   });
 
