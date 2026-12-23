@@ -14,22 +14,57 @@ const fakeBin = path.join(base, 'bin');
 const config = path.join(home, '.config', 'herdr', 'config.toml');
 const gemini = path.join(home, '.gemini', 'config');
 const log = path.join(base, 'herdr.log');
+// The command's own temporary folder, so a test can see that it leaves nothing there.
+const tmp = path.join(base, 'tmp');
 const bin = fileURLToPath(new URL('../../bin/ckit', import.meta.url));
 const bundledScript = fileURLToPath(new URL('../../config/herdr/agy-labels.sh', import.meta.url));
+const bundledRules = fileURLToPath(
+  new URL('../../config/herdr/agy-detection.toml', import.meta.url),
+);
+// The rules herdr downloaded for Antigravity, and the override it reads in their place.
+const remote = path.join(base, 'herdr-state', 'agy.toml');
+const rules = path.join(home, '.config', 'herdr', 'agent-detection', 'agy.toml');
+const REMOTE = 'id = "agy"\nversion = "2026.1"\n\n[[rules]]\nid = "theirs"\nstate = "working"\n';
 
 // Stands in for herdr: says where its config is, and accepts a config unless it holds the
 // text in STUB_REJECT. It lists its agents only when STUB_AGENTS names them, as a running one.
 function fakeHerdr() {
   const fs = require('node:fs');
+  const path = require('node:path');
   const args = process.argv.slice(2);
   const { STUB_LOG, STUB_CONFIG, STUB_REJECT, STUB_DOWN, STUB_AGENTS } = process.env;
-  const { HERDR_CONFIG_PATH } = process.env;
+  const { STUB_REMOTE, STUB_BLIND, HERDR_CONFIG_PATH, HOME, XDG_CONFIG_HOME } = process.env;
   fs.appendFileSync(STUB_LOG, `${JSON.stringify(args)}\n`);
   const call = args.join(' ');
+  const text = (file) => {
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch {
+      return null;
+    }
+  };
   if (call === '--version') console.log('herdr 9.9.9');
   else if (call === '--help') console.log(`herdr\n\nConfig: ${STUB_CONFIG}\nLogs:   nowhere`);
-  else if (call === 'server reload-config') process.exit(STUB_DOWN ? 1 : 0);
-  else if (call === 'agent list' && STUB_AGENTS) {
+  else if (call === 'server reload-config' || call === 'server reload-agent-manifests')
+    process.exit(STUB_DOWN ? 1 : 0);
+  else if (call.startsWith('agent explain --file ')) {
+    // Like herdr: an override it cannot read is dropped with a warning, and the downloaded rules
+    // are read in its place. With STUB_BLIND it looks for the override somewhere else than HOME.
+    const dir = XDG_CONFIG_HOME || path.join(HOME, '.config');
+    const override = path.join(dir, 'herdr', 'agent-detection', 'agy.toml');
+    const own = STUB_BLIND && override.startsWith(HOME) ? null : text(override);
+    const bad = own !== null && Boolean(STUB_REJECT) && own.includes(STUB_REJECT);
+    const downloaded = STUB_REMOTE ? text(STUB_REMOTE) : null;
+    const used = own !== null && !bad ? own : downloaded;
+    const source = downloaded === null ? 'bundled' : `remote:${STUB_REMOTE}`;
+    const answer = {
+      state: 'idle',
+      manifest_source: own !== null && !bad ? override : source,
+      manifest_version: /^version = "(.+)"$/m.exec(used ?? '')?.[1] ?? 'built-in',
+      warning: bad ? `local override ignored: ${STUB_REJECT}` : null,
+    };
+    console.log(JSON.stringify(answer));
+  } else if (call === 'agent list' && STUB_AGENTS) {
     const agents = STUB_AGENTS.split(',').map((agent) => ({ agent }));
     console.log(JSON.stringify({ result: { agents } }));
   } else if (call === 'config check') {
@@ -51,16 +86,20 @@ fs.mkdirSync(fakeBin, { recursive: true });
 fs.writeFileSync(path.join(fakeBin, 'herdr'), `#!/usr/bin/env node\n(${fakeHerdr})();\n`, {
   mode: 0o755,
 });
+// Stands in for the Antigravity CLI, which prints its version alone.
+const fakeAgy = '#!/bin/sh\n[ -n "$STUB_AGY" ] || exit 1\necho "$STUB_AGY"\n';
+fs.writeFileSync(path.join(fakeBin, 'agy'), fakeAgy, { mode: 0o755 });
 
 // Tests run inside herdr panes and Claude sessions too: neither may reach the real ones.
 const env = Object.fromEntries(
   Object.entries(process.env).filter(
-    ([name]) => !/^(ANTHROPIC_|CLAUDE_|HERDR_|DISABLE_|DO_NOT_TRACK$)/.test(name),
+    ([name]) => !/^(AGY_|ANTHROPIC_|CLAUDE_|HERDR_|DISABLE_|DO_NOT_TRACK$)/.test(name),
   ),
 );
 const nodeDir = path.dirname(process.execPath);
 Object.assign(env, {
   HOME: home,
+  TMPDIR: tmp,
   PATH: [fakeBin, nodeDir, '/usr/bin', '/bin'].join(path.delimiter),
   SHELL: '/bin/zsh',
   ZDOTDIR: '',
@@ -70,6 +109,8 @@ Object.assign(env, {
   CLAUDE_KIT_CONFIG_DIR: path.join(base, 'kit-config'),
   STUB_LOG: log,
   STUB_CONFIG: config,
+  STUB_REMOTE: remote,
+  STUB_AGY: '1.6.3',
 });
 const ckit = (args, vars = {}) => {
   const run = spawnSync(process.execPath, [bin, ...args], {
@@ -146,8 +187,10 @@ const HOOKS = `{
 
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 beforeEach(() => {
-  for (const dir of [home, state]) fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(home, { recursive: true });
+  for (const dir of [home, state, tmp]) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of [home, tmp]) fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(path.dirname(remote), { recursive: true });
+  fs.writeFileSync(remote, REMOTE);
   fs.writeFileSync(log, '');
 });
 
@@ -199,6 +242,7 @@ describe('ckit herdr', () => {
     );
     assert.match(fresh.out, /^wait labels: off$/m);
     assert.match(fresh.out, /^Antigravity hooks: no ~\/\.gemini\/config on this machine$/m);
+    assert.doesNotMatch(fresh.out, /^Antigravity (rules|signal):/m);
     assert.match(fresh.out, /^pane colors: 24-bit \(no ckit block in ~\/\.zshenv\)/m);
     assert.doesNotMatch(fresh.out, /\x1b\[/);
     assert.match(fresh.out, /`ckit herdr apply` writes the profile; it asks first\.\n$/);
@@ -216,6 +260,9 @@ describe('ckit herdr', () => {
     assert.match(applied.out, /^ {2}added {6}ui\.sidebar\.agents\.rows_by_agent\.agy \(3 rows\)$/m);
     assert.match(applied.out, /^herdr reloaded its config$/m);
     assert.match(applied.out, /^Antigravity hooks: skipped, there is no ~\/\.gemini\/config/m);
+    assert.doesNotMatch(applied.out, /^Antigravity (rules|signal):/m);
+    assert.equal(fs.existsSync(rules), false);
+    assert.equal(fs.existsSync(path.join(home, '.zshenv')), false);
     assert.match(applied.out, /^wait labels: on for Claude sessions started from now on$/m);
     assert.match(applied.out, /^session restore: on for the same sessions; herdr reopens them/m);
     assert.equal(
@@ -246,6 +293,8 @@ describe('ckit herdr', () => {
     assert.match(off.out, /^ {2}removed {4}theme\.name$/m);
     assert.match(off.out, /^herdr is not running: it reads the file when it starts$/m);
     assert.match(off.out, /^Antigravity hooks: none on record$/m);
+    assert.match(off.out, /^Antigravity rules: none on record$/m);
+    assert.match(off.out, /^Antigravity signal: no block to remove$/m);
     assert.match(off.out, /^wait labels: off for Claude sessions started from now on$/m);
     assert.match(off.out, /^session restore: off; herdr keeps a command it holds until Claude/m);
     assert.equal(fs.existsSync(config), false);
@@ -407,19 +456,22 @@ describe('ckit herdr', () => {
     assert.deepEqual(Object.keys(hooks), ['herdr', 'ckit-herdr']);
     assert.deepEqual(hooks.herdr, JSON.parse(HOOKS).herdr);
     const block = hooks['ckit-herdr'];
-    assert.deepEqual(Object.keys(block), ['PreToolUse', 'PostToolUse', 'Stop']);
-    assert.deepEqual(
-      block.PreToolUse.map((group) => [group.matcher, group.hooks[0].command]),
-      [
-        ['ask_question', `sh '${script}' question`],
-        ['ask_permission', `sh '${script}' permission`],
-      ],
-    );
-    assert.equal(block.Stop[0].command, `sh '${script}' stop`);
+    assert.deepEqual(Object.keys(block), ['PreToolUse', 'PostToolUse', 'PreInvocation', 'Stop']);
+    const groups = (event) => block[event].map(({ matcher, hooks: [hook] }) => [matcher, hook]);
+    const runs = (event) => ({ type: 'command', command: `sh '${script}' ${event}`, timeout: 5 });
+    assert.deepEqual(groups('PreToolUse'), [['.*', runs('pre')]]);
+    assert.deepEqual(groups('PostToolUse'), [['.*', runs('post')]]);
+    assert.deepEqual(block.PreInvocation, [runs('turn')]);
+    assert.deepEqual(block.Stop, [runs('stop')]);
     assert.equal(read(script), read(bundledScript));
     assert.equal(fs.statSync(script).mode & 0o111, 0o111);
     assert.match(herdr().out, /^Antigravity hooks: installed · ~\/\.gemini\/config\/hooks\.json$/m);
     assert.match(herdr('apply').out, /^Antigravity hooks: unchanged in /m);
+
+    // The script of an earlier ckit is replaced, also where the block has stayed the same.
+    write(script, '#!/bin/sh\necho "{}"\n');
+    assert.match(herdr('apply').out, /^Antigravity hooks: updated in /m);
+    assert.equal(read(script), read(bundledScript));
 
     // Another program may write the file back with its keys in another order.
     const stop = block.Stop.map(({ type, command, timeout }) => ({ timeout, command, type }));
@@ -427,10 +479,14 @@ describe('ckit herdr', () => {
     write(path.join(gemini, 'hooks.json'), JSON.stringify(sorted, null, 2));
     assert.match(herdr().out, /^Antigravity hooks: installed · /m);
 
+    // The script keeps the tool calls that are open in ckit's state folder.
+    const openCalls = path.join(state, 'herdr', 'agy');
+    write(path.join(openCalls, 'w1:p1,c1,000004,call_4,run_command'), '');
     const off = herdr('off');
     assert.match(off.out, /^Antigravity hooks: removed from ~\/\.gemini\/config\/hooks\.json$/m);
     assert.equal(read(path.join(gemini, 'hooks.json')), HOOKS);
     assert.equal(fs.existsSync(script), false);
+    assert.equal(fs.existsSync(openCalls), false);
   });
 
   test('a hook block the user changed stays, and a hooks.json that cannot be read stops only that part', () => {
@@ -464,6 +520,204 @@ describe('ckit herdr', () => {
     assert.match(broken.out, /^wait labels: on/m);
     assert.equal(read(file), '{ not json');
     assert.equal(record().decision.answer, 'applied');
+  });
+
+  test('an Antigravity that takes {} for a refusal gets no hook before a tool', () => {
+    fs.mkdirSync(gemini, { recursive: true });
+    const file = path.join(gemini, 'hooks.json');
+    const events = () => Object.keys(JSON.parse(read(file))['ckit-herdr']);
+    const needs = 'the labels for a permission and a question need Antigravity CLI 1.5.30 or newer';
+    const line = (run) => /^Antigravity hooks: (.*)$/m.exec(run.out)[1];
+    for (const [version, found] of [
+      ['1.5.29', 'this one is 1.5.29'],
+      ['0.9.40', 'this one is 0.9.40'],
+      ['', '`agy --version` did not answer'],
+    ]) {
+      const applied = herdr('apply', { STUB_AGY: version });
+      assert.equal(applied.code, 0, applied.err);
+      assert.match(line(applied), /^(added to|unchanged in) ~\/\.gemini\/config\/hooks\.json · /);
+      assert.ok(line(applied).endsWith(` · ${needs}, and ${found}`), line(applied));
+      assert.deepEqual(events(), ['PostToolUse', 'PreInvocation', 'Stop']);
+      assert.equal(line(herdr()), `installed · ~/.gemini/config/hooks.json · ${needs}`);
+    }
+    for (const version of ['1.5.30', '1.6.3', '1.10.2', '2.0.0']) {
+      const applied = herdr('apply', { STUB_AGY: version });
+      assert.match(line(applied), /^(updated|unchanged) in ~\/\.gemini\/config\/hooks\.json$/);
+      assert.equal(events()[0], 'PreToolUse', version);
+    }
+    assert.equal(line(herdr()), 'installed · ~/.gemini/config/hooks.json');
+  });
+
+  test('a block that an earlier ckit wrote is named as such, and apply brings it up to date', () => {
+    fs.mkdirSync(gemini, { recursive: true });
+    herdr('apply');
+    const script = path.join(gemini, 'hooks', 'ckit-herdr-labels.sh');
+    const earlier = { Stop: [{ type: 'command', command: `sh '${script}' stop`, timeout: 5 }] };
+    write(path.join(gemini, 'hooks.json'), JSON.stringify({ 'ckit-herdr': earlier }, null, 2));
+    const noted = record();
+    noted.agy.block = earlier;
+    write(path.join(state, 'herdr.json'), JSON.stringify(noted));
+    assert.match(
+      herdr().out,
+      /^Antigravity hooks: an older block is installed: `ckit herdr apply` brings it up to date$/m,
+    );
+    assert.match(herdr('apply').out, /^Antigravity hooks: updated in ~\/\.gemini\/config\//m);
+    assert.match(herdr().out, /^Antigravity hooks: installed · ~\/\.gemini\/config\/hooks\.json$/m);
+  });
+
+  test("Antigravity's dialogs get ckit's rules after herdr's own, in a file herdr has checked", () => {
+    fs.mkdirSync(gemini, { recursive: true });
+    const shown = '~/.config/herdr/agent-detection/agy.toml';
+    const line = (run) => /^Antigravity rules: (.*)$/m.exec(run.out)[1];
+    assert.equal(line(herdr()), 'not installed');
+    const applied = herdr('apply');
+    assert.equal(applied.code, 0, applied.err);
+    const built = `(herdr's rules 2026.1 with ckit's)`;
+    assert.equal(line(applied), `written to ${shown} ${built} · herdr reloaded its rules`);
+    const text = read(rules);
+    assert.match(text, /^# Written by `ckit herdr apply`: herdr's own rules for Antigravity, then/);
+    assert.ok(text.endsWith(`\n\n${REMOTE}\n${read(bundledRules)}`));
+    assert.equal(record().detection.file, rules);
+    assert.equal(record().detection.from.file, remote);
+    assert.equal(record().detection.from.version, '2026.1');
+    // herdr was asked three times: for its own rules, about the copy, and where it reads them.
+    const asked = calls().filter((call) => call.startsWith('agent explain --file '));
+    assert.equal(asked.length, 3);
+    assert.equal(calls().filter((call) => call === 'server reload-agent-manifests').length, 1);
+    assert.equal(line(herdr()), `installed · ${shown} ${built}`);
+    assert.equal(line(herdr('apply', { STUB_DOWN: '1' })), `unchanged in ${shown}`);
+    assert.equal(read(rules), text);
+
+    // herdr downloads newer rules of its own: the copy hides them until it is built again.
+    write(remote, REMOTE.replace('2026.1', '2026.2'));
+    assert.equal(
+      line(herdr()),
+      `installed · ${shown} ${built} · herdr has newer rules of its own: \`ckit herdr apply\` brings it up to date`,
+    );
+    assert.equal(
+      line(herdr('apply', { STUB_DOWN: '1' })),
+      `written to ${shown} (herdr's rules 2026.2 with ckit's) · herdr is not running: it reads them when it starts`,
+    );
+    assert.match(read(rules), /^version = "2026\.2"$/m);
+    assert.equal(line(herdr()), `installed · ${shown} (herdr's rules 2026.2 with ckit's)`);
+
+    assert.equal(line(herdr('off')), `removed ${shown} · herdr reloaded its rules`);
+    assert.equal(fs.existsSync(path.dirname(rules)), false);
+    assert.equal(record().detection, undefined);
+    assert.equal(line(herdr('off')), 'none on record');
+  });
+
+  test("a rules file that is not ckit's stays, and one herdr cannot use is never left behind", () => {
+    fs.mkdirSync(gemini, { recursive: true });
+    const shown = '~/.config/herdr/agent-detection/agy.toml';
+    const line = (run) => /^Antigravity rules: (.*)$/m.exec(run.out)[1];
+    const mine = 'id = "agy"\n# mine\n';
+    write(rules, mine);
+    const kept = herdr('apply');
+    assert.equal(kept.code, 0, kept.err);
+    assert.equal(
+      line(kept),
+      `kept ${shown}: ckit did not write it, or it was changed since. Remove it and run \`ckit herdr apply\` again for ckit's rules`,
+    );
+    assert.equal(read(rules), mine);
+    assert.equal(record().detection, undefined);
+    assert.equal(line(herdr()), `not installed · ${shown} is not ckit's`);
+    assert.equal(line(herdr('off')), 'none on record');
+    assert.equal(read(rules), mine);
+
+    // The file ckit wrote, changed by hand since: it stays through `apply` and through `off`.
+    fs.rmSync(rules);
+    herdr('apply');
+    write(rules, `${read(rules)}# mine\n`);
+    assert.match(line(herdr('apply')), /^kept .+: ckit did not write it, or it was changed since/);
+    assert.equal(line(herdr('off')), `kept ${shown}: changed after \`ckit herdr apply\``);
+    assert.match(read(rules), /\n# mine\n$/);
+    assert.equal(record().detection, undefined);
+
+    fs.rmSync(rules);
+    const untouched = (vars, pattern) => {
+      const run = herdr('apply', vars);
+      assert.equal(run.code, 1);
+      assert.match(line(run), pattern);
+      assert.match(run.out, /^wait labels: on/m);
+      assert.equal(fs.existsSync(rules), false);
+      assert.equal(record().detection, undefined);
+    };
+    untouched(
+      { STUB_REMOTE: '' },
+      /^not changed \(herdr has not downloaded its rules for Antigravity, .+ Run `herdr server update-agent-manifests`, then `ckit herdr apply` again\)$/,
+    );
+    untouched(
+      { STUB_REJECT: 'ckit_dialog_footer' },
+      /^not changed \(herdr does not accept ckit's rules for Antigravity, so nothing was written \(local override ignored: ckit_dialog_footer\)\)$/,
+    );
+    untouched(
+      { STUB_BLIND: '1' },
+      /^not changed \(herdr does not read .+agy\.toml \(it reads remote:.+\), so that file was taken out again\)$/,
+    );
+    assert.deepEqual(fs.readdirSync(tmp), []);
+  });
+
+  test('Antigravity is asked to say that it waits, by one block in the shell startup file', () => {
+    fs.mkdirSync(gemini, { recursive: true });
+    const zshenv = path.join(home, '.zshenv');
+    const line = (run) => /^Antigravity signal: (.*)$/m.exec(run.out)[1];
+    const sourced = (vars) =>
+      spawnSync('sh', ['-c', `. "${zshenv}"; echo "\${AGY_CLI_OSC94-unset}"`], {
+        env: { PATH: env.PATH, ...vars },
+        encoding: 'utf8',
+      }).stdout.trim();
+    assert.equal(line(herdr()), 'off (no ckit block in ~/.zshenv) · AGY_CLI_OSC94 here: unset');
+
+    write(zshenv, 'export EDITOR=vi\n');
+    herdr('pane-colors', '256');
+    const colors = read(zshenv);
+    assert.equal(
+      line(herdr('apply')),
+      'block added to ~/.zshenv; it counts for Antigravity started from a new shell in a herdr pane',
+    );
+    assert.ok(read(zshenv).startsWith(`${colors}\n# >>> ckit herdr agy-signal >>>\n# `));
+    const SIGNAL =
+      'if [ "${HERDR_ENV:-}" = 1 ]; then export AGY_CLI_OSC94="${AGY_CLI_OSC94:-on}"; fi';
+    assert.ok(read(zshenv).endsWith(`\n${SIGNAL}\n# <<< ckit herdr agy-signal <<<\n`));
+    assert.equal(sourced({ HERDR_ENV: '1' }), 'on');
+    assert.equal(sourced({ HERDR_ENV: '1', AGY_CLI_OSC94: 'off' }), 'off', 'a set value stays');
+    assert.equal(sourced({ TERM_PROGRAM: 'herdr' }), 'unset');
+    assert.equal(sourced({}), 'unset');
+    assert.equal(line(herdr('apply')), 'unchanged in ~/.zshenv');
+
+    // The block of an earlier ckit is replaced where it stands, and nothing around it moves.
+    const current = read(zshenv);
+    write(zshenv, `${current.replace(SIGNAL, 'export AGY_CLI_OSC94=on')}export PAGER=less\n`);
+    assert.equal(
+      line(herdr('apply')),
+      'block updated in ~/.zshenv; it counts for Antigravity started from a new shell in a herdr pane',
+    );
+    assert.equal(read(zshenv), `${current}export PAGER=less\n`);
+    write(zshenv, current);
+    assert.equal(
+      line(herdr({ AGY_CLI_OSC94: 'on' })),
+      'on (ckit block in ~/.zshenv) · AGY_CLI_OSC94 here: on',
+    );
+
+    // Each block goes alone: `off` leaves the pane colors, and they leave the signal.
+    assert.equal(line(herdr('off')), 'block removed from ~/.zshenv');
+    assert.equal(read(zshenv), colors);
+    assert.equal(line(herdr('off')), 'no block to remove');
+    herdr('apply');
+    herdr('pane-colors', 'truecolor');
+    assert.match(read(zshenv), /^export EDITOR=vi\n\n# >>> ckit herdr agy-signal >>>\n/);
+    herdr('off');
+    assert.equal(read(zshenv), 'export EDITOR=vi\n');
+
+    const fish = herdr('apply', { SHELL: '/usr/bin/fish' });
+    assert.equal(fish.code, 0, fish.err);
+    assert.match(line(fish), /^not set: the shell is fish, .+; in sh that is: if \[ /);
+    assert.ok(line(fish).endsWith(`; in sh that is: ${SIGNAL}`));
+    assert.equal(
+      line(herdr({ SHELL: '/usr/bin/fish' })),
+      'off (this shell is not zsh or bash) · AGY_CLI_OSC94 here: unset',
+    );
   });
 
   test('pane-colors adds one block to the shell startup file and removes exactly that', () => {

@@ -1,0 +1,44 @@
+# ckit: rules for Antigravity that herdr's own set lacks. `ckit herdr apply` puts them after the
+# rules herdr downloaded and installs the result as herdr's override for agy.
+
+# Antigravity says so itself while it waits: a tool approval, a question, a sign-in, a plan review.
+[[rules]]
+id = "ckit_needs_input"
+state = "blocked"
+priority = 320
+region = "osc_progress"
+regex = ['^4;4(?:;|$)']
+
+# A dialog ends with a hint row above the footer. herdr knows the rows of a command and of a
+# question; a file dialog has "↑/↓ Navigate · ctrl+r Review" or "… · f full diff · ctrl+r Review".
+[[rules]]
+id = "ckit_dialog_footer"
+state = "blocked"
+priority = 275
+region = "bottom_non_empty_lines(3)"
+visible_blocker = true
+contains = ["esc to cancel"]
+line_regex = ['(?i)^\s*↑/↓ navigate\b']
+not = [{ contains = ["tab complete"] }]
+
+# The same dialogs in a pane too low for the hint row: the question and the chosen answer remain.
+[[rules]]
+id = "ckit_dialog_question"
+state = "blocked"
+priority = 274
+region = "bottom_non_empty_lines(12)"
+visible_blocker = true
+line_regex = [
+  '(?i)^\W*(?:accept this|allow|run this|grant|do you want to)\b.*\?\s*$',
+  '^\s*>\s*\d\.\s+\S',
+]
+not = [{ contains = ["? for shortcuts"] }, { line_regex = ['^\s*>\s*$'] }]
+
+# A subagent that asks for approval draws its request above the prompt of the main conversation.
+[[rules]]
+id = "ckit_subagent_approval"
+state = "blocked"
+priority = 273
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+contains = ["needs approval for", "ctrl+k approve"]

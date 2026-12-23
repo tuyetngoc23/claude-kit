@@ -26,8 +26,8 @@ export const HERDR_CHANGE = /\bckit\b[\s\S]*\bherdr\b[\s\S]*\b(apply|off|pane-co
 
 const ASK = {
   apply:
-    "herdr profile: this writes ckit's herdr settings (theme, sorting, toasts, sidebar rows for Claude and Antigravity) into herdr's config.toml, adds a hook block for Antigravity where it is set up, and turns on two things in ckit's Claude hooks: the wait labels, and session restore, which tells herdr how to reopen each Claude session when it starts again. What was there before is recorded; `ckit herdr off` puts it back.",
-  off: 'herdr profile: this puts back the herdr settings recorded before `ckit herdr apply`, removes the Antigravity hook block, and turns the wait labels and session restore off.',
+    "herdr profile: this writes ckit's herdr settings (theme, sorting, toasts, sidebar rows for Claude and Antigravity) into herdr's config.toml. Where Antigravity is set up it adds three things: a hook block in Antigravity's hooks.json, a rules file for herdr (agent-detection/agy.toml: herdr's own rules for Antigravity with ckit's at the end), and a marked block in your shell startup file that sets AGY_CLI_OSC94=on inside herdr panes. It turns on two things in ckit's Claude hooks: the wait labels, and session restore, which tells herdr how to reopen each Claude session when it starts again. What was there before is recorded; `ckit herdr off` puts it back.",
+  off: 'herdr profile: this puts back the herdr settings recorded before `ckit herdr apply`, removes the Antigravity hook block, the rules file for Antigravity and the block in your shell startup file, and turns the wait labels and session restore off.',
   'pane-colors':
     'herdr pane colors: this adds to, or removes from, your shell startup file a marked block that unsets COLORTERM inside herdr panes, so programs started there use 256 colors instead of 24-bit color.',
 };
@@ -39,6 +39,8 @@ const OFFER =
   "herdr profile (ckit): this machine runs herdr, and ckit's herdr profile is not applied: theme and sorting, sidebar rows for Claude and Antigravity, labels that say why a pane waits (question, plan approval, permission, background work), and Claude sessions that reopen when herdr starts again. At the start of your next reply, tell the user in one sentence and run `ckit herdr apply`: the permission prompt is their answer. If they decline, run `ckit herdr decline` and do not bring it up again. If the command is refused because the permission mode cannot ask, tell the user they can run `! ckit herdr apply` themselves.";
 const RULES_CHANGED =
   "herdr profile (ckit): ckit's herdr rules changed since they were applied on this machine. Tell the user once: `ckit herdr status` shows what differs, and `ckit herdr apply` brings the machine up to date (it asks first).";
+const RULES_BEHIND =
+  "herdr profile (ckit): herdr has downloaded newer rules for Antigravity than the ones ckit's rules file was built from, and that file hides them. Tell the user once: `ckit herdr apply` builds it again from the newer rules (it asks first).";
 
 // The same word reader as `ckit model`: the session guard and the command must agree on a call.
 export function herdrCall(words) {
@@ -85,6 +87,7 @@ export function herdr(args, env = process.env, extra = {}) {
   return {
     ok: !run.error && run.status === 0,
     missing: run.error?.code === 'ENOENT',
+    out: run.stdout ?? '',
     text: `${run.stdout ?? ''}${run.stderr ?? ''}`.trim(),
   };
 }
@@ -203,12 +206,24 @@ export function profileApplied() {
   return readJsonOrNull(STATE_FILE)?.decision?.answer === 'applied';
 }
 
-function readText(file) {
+export function readText(file) {
   try {
     return fs.readFileSync(file, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw new SettingsError(`${file}: it cannot be read (${error.code})`);
+  }
+}
+
+// ckit's rules file for Antigravity is a copy of herdr's rules with its own at the end: once
+// herdr downloads newer ones, the copy hides them until `apply` builds it again.
+export function detectionBehind(state) {
+  const from = state.detection?.from;
+  if (!from) return false;
+  try {
+    return shortHash(fs.readFileSync(from.file, 'utf8')) !== from.hash;
+  } catch {
+    return false;
   }
 }
 
@@ -386,7 +401,7 @@ export function describeStatus(status) {
 }
 
 // One line for the session start, at most once a week: the offer while nothing was decided, or
-// a note when the machine applied an older set of rules. Null when there is nothing to say.
+// a note when the machine runs on older rules than it could. Null when there is nothing to say.
 export function sessionNote(env = process.env, now = Date.now()) {
   if (!herdrHere(env)) return null;
   let state;
@@ -398,7 +413,8 @@ export function sessionNote(env = process.env, now = Date.now()) {
   const answer = state.decision?.answer;
   const outdated =
     answer === 'applied' && Object.values(state.files).some((file) => file.rules !== rulesHash());
-  if (answer && !outdated) return null;
+  const behind = answer === 'applied' && detectionBehind(state);
+  if (answer && !outdated && !behind) return null;
   const last = Date.parse(state.offeredAt ?? '');
   if (Number.isFinite(last) && now - last < OFFER_EVERY_MS) return null;
   try {
@@ -408,5 +424,6 @@ export function sessionNote(env = process.env, now = Date.now()) {
   } catch {
     return null;
   }
-  return outdated ? RULES_CHANGED : OFFER;
+  if (outdated) return RULES_CHANGED;
+  return behind ? RULES_BEHIND : OFFER;
 }

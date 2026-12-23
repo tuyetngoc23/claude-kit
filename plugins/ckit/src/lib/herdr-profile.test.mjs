@@ -11,6 +11,7 @@ process.env.CLAUDE_KIT_STATE_DIR = path.join(base, 'state');
 const profile = await import('./herdr-profile.mjs');
 const { tomlSet } = await import('./toml-edit.mjs');
 const { SettingsError } = await import('./model-presets.mjs');
+const { shortHash } = await import('./root.mjs');
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOWHERE = { PATH: path.join(base, 'empty') };
@@ -31,6 +32,11 @@ describe('herdr profile', () => {
       assert.equal(verdict(call).decision, 'ask', call);
     assert.match(verdict('apply').reason, /^herdr profile: this writes ckit's herdr settings/);
     assert.match(verdict('off').reason, /^herdr profile: this puts back/);
+    // The prompt names every file the command touches, also the ones for Antigravity.
+    for (const named of ['hooks.json', 'agent-detection/agy.toml', 'shell startup file'])
+      assert.ok(verdict('apply').reason.includes(named), named);
+    for (const named of ['hook block', 'rules file for Antigravity', 'shell startup file'])
+      assert.ok(verdict('off').reason.includes(named), named);
     assert.match(
       verdict('pane-colors truecolor').reason,
       /^herdr pane colors: this adds to, or removes/,
@@ -139,6 +145,36 @@ describe('herdr profile', () => {
     assert.match(note, /^herdr profile \(ckit\): ckit's herdr rules changed since/);
     assert.equal(profile.sessionNote(IN_PANE, now + DAY), null);
     assert.equal(profile.sessionNote(IN_PANE, now + 8 * DAY), note);
+  });
+
+  test('a machine whose rules for Antigravity fell behind the ones herdr downloaded is told', () => {
+    const now = Date.parse('2026-01-10T00:00:00Z');
+    const downloaded = path.join(base, 'agy.toml');
+    fs.writeFileSync(downloaded, 'version = "1"\n');
+    const from = { file: downloaded, hash: shortHash('version = "1"\n'), version: '1' };
+    profile.saveState((state) => {
+      state.detection = { file: '/somewhere/agy.toml', hash: 'any', from };
+    });
+    fs.writeFileSync(downloaded, 'version = "2"\n');
+    assert.equal(profile.detectionBehind(profile.readState()), true);
+    // Nothing was offered yet, so the offer comes first; `off` and `decline` end every note.
+    assert.match(profile.sessionNote(IN_PANE, now), /^herdr profile \(ckit\): this machine runs/);
+    for (const answer of ['declined', 'off']) {
+      profile.recordDecision(answer);
+      assert.equal(profile.sessionNote(IN_PANE, now + 30 * DAY), null, answer);
+    }
+    profile.recordDecision('applied');
+    const note = profile.sessionNote(IN_PANE, now + 30 * DAY);
+    assert.match(note, /^herdr profile \(ckit\): herdr has downloaded newer rules for Antigravity/);
+    assert.match(note, /`ckit herdr apply` builds it again from the newer rules/);
+    assert.equal(profile.sessionNote(IN_PANE, now + 31 * DAY), null);
+    assert.equal(profile.sessionNote(IN_PANE, now + 38 * DAY), note);
+
+    fs.writeFileSync(downloaded, 'version = "1"\n');
+    assert.equal(profile.sessionNote(IN_PANE, now + 60 * DAY), null);
+    fs.rmSync(downloaded);
+    assert.equal(profile.detectionBehind(profile.readState()), false);
+    assert.equal(profile.detectionBehind({ files: {} }), false);
   });
 
   test('a record that cannot be read is never replaced, and counts as not applied', () => {

@@ -1,7 +1,16 @@
 // ckit herdr [status] | apply [--colors truecolor|ansi] | off | decline | pane-colors [256|truecolor]
 // Applies ckit's herdr profile to this machine, or takes it out again.
 import path from 'node:path';
-import { agyStatus, installAgyHooks, removeAgyHooks } from '../lib/herdr-agy.mjs';
+import {
+  agyHere,
+  agySignal,
+  agyStatus,
+  installAgyHooks,
+  removeAgyHooks,
+  setAgySignal,
+  SIGNAL_LINE,
+} from '../lib/herdr-agy.mjs';
+import { detectionStatus, installDetection, removeDetection } from '../lib/herdr-detection.mjs';
 import {
   applyProfile,
   COLORS,
@@ -17,6 +26,7 @@ import { savedResumes } from '../lib/herdr-resume.mjs';
 import { tilde } from '../lib/installs.mjs';
 import { SettingsError } from '../lib/model-presets.mjs';
 import { MODES, paneColors, setPaneColors } from '../lib/pane-colors.mjs';
+import { shellName } from '../lib/shell-block.mjs';
 
 const USAGE = `usage: ckit herdr [status] | apply [--colors truecolor|ansi] | off | decline | pane-colors [256|truecolor]
 
@@ -26,7 +36,8 @@ reopens each Claude session, on its account and at its effort, when it starts ag
 
   status        what herdr has now, next to the profile (the default)
   apply         write the profile into herdr's config.toml, turn the wait labels and
-                session restore on
+                session restore on, and set Antigravity up where it is installed: its
+                hooks, herdr's rules for its dialogs, its signal that it waits
                 --colors ansi   for a terminal without 24-bit color (default: truecolor)
   off           put back what was there before \`apply\`
   decline       do not offer the profile again
@@ -53,17 +64,66 @@ function reloadLine({ changed, reloaded }) {
   );
 }
 
-// A hooks.json that cannot be read stops this part only: the herdr settings are still the user's
+// A file that cannot be read stops its own part only: the herdr settings are still the user's
 // answer, and the line says what was left alone.
-function antigravity(act, describe) {
+function part(name, act, describe) {
   try {
-    say(`Antigravity hooks: ${describe(act())}`);
+    say(`Antigravity ${name}: ${describe(act())}`);
     return true;
   } catch (error) {
     if (!(error instanceof SettingsError)) throw error;
-    say(`Antigravity hooks: not changed (${error.message})`);
+    say(`Antigravity ${name}: not changed (${error.message})`);
     return false;
   }
+}
+
+const NEEDS = 'the labels for a permission and a question need Antigravity CLI 1.5.30 or newer';
+const withRules = (version) => `herdr's rules ${version ?? 'of unknown version'} with ckit's`;
+const reloaded = (done) =>
+  done.reloaded ? 'herdr reloaded its rules' : 'herdr is not running: it reads them when it starts';
+const signalOn = () => setAgySignal(true);
+const signalOff = () => setAgySignal(false);
+
+function applyAntigravity() {
+  const hooks = part('hooks', installAgyHooks, (done) => {
+    if (done.skipped) return 'skipped, there is no ~/.gemini/config on this machine';
+    const verb = !done.changed ? 'unchanged in' : done.had ? 'updated in' : 'added to';
+    const found = done.version ? `this one is ${done.version}` : '`agy --version` did not answer';
+    return `${verb} ${tilde(done.hooks)}${done.partial ? ` · ${NEEDS}, and ${found}` : ''}`;
+  });
+  if (!agyHere()) return hooks;
+  const rules = part('rules', installDetection, (done) => {
+    if (done.kept)
+      return `kept ${tilde(done.file)}: ckit did not write it, or it was changed since. Remove it and run \`ckit herdr apply\` again for ckit's rules`;
+    if (!done.changed) return `unchanged in ${tilde(done.file)}`;
+    return `written to ${tilde(done.file)} (${withRules(done.version)}) · ${reloaded(done)}`;
+  });
+  const signal = part('signal', signalOn, (done) => {
+    if (!done.file)
+      return `not set: the shell is ${shellName()}, and ckit edits the startup file of zsh and bash only. Antigravity says that it waits once AGY_CLI_OSC94=on is set in herdr panes; in sh that is: ${SIGNAL_LINE}`;
+    if (!done.changed) return `unchanged in ${tilde(done.file)}`;
+    const verb = done.had ? 'updated in' : 'added to';
+    return `block ${verb} ${tilde(done.file)}; it counts for Antigravity started from a new shell in a herdr pane`;
+  });
+  return hooks && rules && signal;
+}
+
+function removeAntigravity() {
+  const hooks = part('hooks', removeAgyHooks, (done) => {
+    if (!done.recorded) return 'none on record';
+    if (done.kept.length)
+      return `kept ${done.kept.map(tilde).join(' and ')}: changed after \`ckit herdr apply\``;
+    return `removed from ${tilde(done.hooks)}`;
+  });
+  const rules = part('rules', removeDetection, (done) => {
+    if (!done.recorded) return 'none on record';
+    if (done.kept) return `kept ${tilde(done.file)}: changed after \`ckit herdr apply\``;
+    return `removed ${tilde(done.file)} · ${reloaded(done)}`;
+  });
+  const signal = part('signal', signalOff, (done) =>
+    done.changed ? `block removed from ${tilde(done.file)}` : 'no block to remove',
+  );
+  return hooks && rules && signal;
 }
 
 function apply(colors) {
@@ -76,15 +136,11 @@ function apply(colors) {
     else row('updated', `${key}: ${from} -> ${raw}`);
   }
   reloadLine(result);
-  const hooks = antigravity(installAgyHooks, (done) =>
-    done.skipped
-      ? 'skipped, there is no ~/.gemini/config on this machine'
-      : `${done.changed ? 'added to' : 'unchanged in'} ${tilde(done.hooks)}`,
-  );
+  const antigravity = applyAntigravity();
   recordDecision('applied');
   say('wait labels: on for Claude sessions started from now on');
   say('session restore: on for the same sessions; herdr reopens them when it starts again');
-  return hooks ? 0 : 1;
+  return antigravity ? 0 : 1;
 }
 
 function off() {
@@ -102,18 +158,13 @@ function off() {
     }
     reloadLine(result);
   }
-  const hooks = antigravity(removeAgyHooks, (done) => {
-    if (!done.recorded) return 'none on record';
-    if (done.kept.length)
-      return `kept ${done.kept.map(tilde).join(' and ')}: changed after \`ckit herdr apply\``;
-    return `removed from ${tilde(done.hooks)}`;
-  });
+  const antigravity = removeAntigravity();
   const was = profileApplied();
   recordDecision('off');
   say(`wait labels: ${was ? 'off for Claude sessions started from now on' : 'were off'}`);
   // herdr drops a command only when Claude exits in its pane: nothing ckit can send clears it.
   if (was) say('session restore: off; herdr keeps a command it holds until Claude exits there');
-  return hooks ? 0 : 1;
+  return antigravity ? 0 : 1;
 }
 
 function colorSample() {
@@ -127,6 +178,28 @@ function paneLine() {
     ? `${mode === '256' ? 'ckit block in' : 'no ckit block in'} ${tilde(file)}`
     : 'this shell is not zsh or bash';
   return `pane colors: ${mode === '256' ? '256' : '24-bit'} (${where}) · COLORTERM here: ${process.env.COLORTERM || 'unset'}`;
+}
+
+function antigravityLines() {
+  const agy = agyStatus();
+  if (!agy.present) return ['Antigravity hooks: no ~/.gemini/config on this machine'];
+  const again = '`ckit herdr apply` brings it up to date';
+  let hooks = agy.older ? `an older block is installed: ${again}` : 'not installed';
+  if (agy.installed) hooks = `installed · ${tilde(agy.hooks)}${agy.partial ? ` · ${NEEDS}` : ''}`;
+  const found = detectionStatus();
+  let rules = 'not installed';
+  if (found.foreign) rules = `not installed · ${tilde(found.file)} is not ckit's`;
+  if (found.installed)
+    rules = `installed · ${tilde(found.file)} (${withRules(found.version)})${found.behind ? ` · herdr has newer rules of its own: ${again}` : ''}`;
+  const { file, on } = agySignal();
+  const where = file
+    ? `${on ? 'ckit block in' : 'no ckit block in'} ${tilde(file)}`
+    : 'this shell is not zsh or bash';
+  return [
+    `Antigravity hooks: ${agy.error ?? hooks}`,
+    `Antigravity rules: ${rules}`,
+    `Antigravity signal: ${on ? 'on' : 'off'} (${where}) · AGY_CLI_OSC94 here: ${process.env.AGY_CLI_OSC94 || 'unset'}`,
+  ];
 }
 
 // A pane's own session is the one beside its socket; outside a pane it is the default one,
@@ -175,9 +248,7 @@ function status() {
   }
   say(`wait labels: ${profileApplied() ? 'on' : 'off'}`);
   say(restoreLine(profile));
-  const agy = agyStatus();
-  const hooks = agy.error ?? (agy.installed ? `installed · ${tilde(agy.hooks)}` : 'not installed');
-  say(`Antigravity hooks: ${agy.present ? hooks : 'no ~/.gemini/config on this machine'}`);
+  for (const line of antigravityLines()) say(line);
   say(paneLine());
   if (process.stdout.isTTY) say(colorSample());
   if (!profile.record || profile.outdated)
