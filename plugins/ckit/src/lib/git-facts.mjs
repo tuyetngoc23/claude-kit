@@ -7,10 +7,16 @@ import { shortBranch } from './git-branches.mjs';
 import { canonical } from './root.mjs';
 
 const CALL_MS = 1500;
+const PATCH_MS = 3000;
 const BUDGET_MS = 3000;
 const MAX_OUTPUT = 32 * 1024 * 1024;
 const CONFIG_KEYS =
-  '^(push\\.(default|followtags|pushoption)|pull\\.rebase|rebase\\.(updaterefs|autostash)|merge\\.autostash|remote\\.pushdefault|remote\\..*\\.(push|mirror)|branch\\..*\\.(remote|pushremote|rebase))$';
+  '^(push\\.(default|followtags|pushoption)|pull\\.rebase|rebase\\.(updaterefs|autostash)|merge\\.autostash|core\\.hookspath|commit\\.template|remote\\.pushdefault|remote\\..*\\.(push|mirror)|branch\\..*\\.(remote|pushremote|rebase))$';
+// A patch as the leak check reads it: added lines only, every path spelled out as it is.
+const PATCH = ['--no-color', '--no-ext-diff', '--no-textconv', '-U0'];
+const DIFF = ['-c', 'core.quotepath=off', 'diff', ...PATCH];
+const LOG = ['-c', 'core.quotepath=off', 'log', '-p', '--no-merges', ...PATCH];
+const emailIn = (answer) => (answer.status === 0 ? /<([^<>]*)>/.exec(answer.out)?.[1] : null);
 const BRANCH_FORMAT = [
   '%(refname)',
   '%(upstream)',
@@ -18,6 +24,7 @@ const BRANCH_FORMAT = [
   '%(upstream:remoteref)',
   '%(worktreepath)',
 ].join('%00');
+const NO_ANSWER = Object.freeze({ status: null, out: '' });
 const NO_BRANCH = {
   exists: false,
   upstream: '',
@@ -56,6 +63,17 @@ export function gitFacts(
     if (answer.status === null) timedOut = true;
     return answer;
   };
+  // For a patch, which may be large: no answer leaves that one check open and no other fact.
+  const quiet = (args) => {
+    const left = budgetMs - (clock() - started);
+    return left > 0 ? read(dir, args, { timeout: Math.min(PATCH_MS, left) }) : NO_ANSWER;
+  };
+  // What a push to `remote` would bring there: `sources` without what the remote holds already.
+  const beyond = (remote, sources) => [
+    ...sources,
+    '--not',
+    remote ? `--remotes=${remote}` : '--remotes',
+  ];
   const once = (key, make) => {
     if (!memo.has(key)) memo.set(key, make());
     return memo.get(key);
@@ -200,6 +218,77 @@ export function gitFacts(
     tracked: (pathspecs) => records(ask(['ls-files', '-z', '--full-name', '--', ...pathspecs])),
 
     exists: (file) => files.existsSync(path.resolve(dir, file)),
+
+    // Milliseconds left of the time all questions share.
+    remaining: () => budgetMs - (clock() - started),
+
+    // Every remote with the URLs git would use, `insteadOf` applied; `push` marks a push URL.
+    remoteUrls: () =>
+      once('remoteUrls', () =>
+        lines(ask(['remote', '-v']))
+          .map((line) => /^(\S+)\t(.+) \((fetch|push)\)$/.exec(line))
+          .filter(Boolean)
+          .map(([, name, url, use]) => ({ name, url, push: use === 'push' })),
+      ),
+
+    // The addresses a commit made now would carry; null where git has none to give.
+    ident: () =>
+      once('ident', () => ({
+        author: emailIn(ask(['var', 'GIT_AUTHOR_IDENT'])) ?? null,
+        committer: emailIn(ask(['var', 'GIT_COMMITTER_IDENT'])) ?? null,
+      })),
+
+    authorOf: (rev) =>
+      once(`author:${rev}`, () => {
+        const answer = ask(['log', '-1', '--format=%ae', '--end-of-options', rev]);
+        return answer.status === 0 ? answer.out.trim() || null : null;
+      }),
+
+    // The addresses that are the user's own on this machine, in lower case.
+    ownEmails: () =>
+      once('ownEmails', () => {
+        const found = [facts.ident().author, facts.ident().committer];
+        for (const scope of [[], ['--global']]) {
+          const answer = ask(['config', ...scope, '--get', 'user.email']);
+          if (answer.status === 0) found.push(answer.out.trim());
+        }
+        return new Set(found.filter(Boolean).map((email) => email.toLowerCase()));
+      }),
+
+    // The directory that holds the hooks: for a linked work tree that of the main repository.
+    commonDir: () =>
+      once('commonDir', () => {
+        const { gitDir } = facts.location();
+        const shared = readText('commondir');
+        return gitDir && shared ? path.resolve(gitDir, shared) : gitDir;
+      }),
+
+    // `ok` is false when git gave no patch: too large, too slow, or an argument it does not know.
+    patch: (args) =>
+      once(`patch:${args.join('\0')}`, () => {
+        const answer = quiet([...DIFF, ...args]);
+        return { ok: answer.status === 0, text: answer.out };
+      }),
+
+    // The newest `max` commits a push of `sources` would bring to `remote` (null: to any
+    // remote); `more` when there are others. Null when git cannot list them.
+    outgoing: (remote, sources, max) =>
+      once(`outgoing:${remote}:${sources.join('\0')}`, () => {
+        const format = '--format=%H%x00%an%x00%ae%x00%ce';
+        const answer = ask(['log', `--max-count=${max + 1}`, format, ...beyond(remote, sources)]);
+        if (answer.status !== 0) return null;
+        const commits = lines(answer).map((row) => {
+          const [sha, name, email, committer] = row.split('\0');
+          return { sha, name, email, committer };
+        });
+        return { commits: commits.slice(0, max), more: commits.length > max };
+      }),
+
+    // The patches of those commits, each after a line in `format`; merges have none.
+    outgoingPatch: (remote, sources, max, format) => {
+      const answer = quiet([...LOG, `--max-count=${max}`, format, ...beyond(remote, sources)]);
+      return { ok: answer.status === 0, text: answer.out };
+    },
   };
   return facts;
 }

@@ -209,7 +209,7 @@ describe('session queue: who takes a place', () => {
     const a = await holding();
     const looks = [
       bash(b, 'git log --oneline -3'),
-      bash(b, 'git add src/a.ts && git commit -m x -- src/a.ts && git push'),
+      bash(b, 'git add src/a.ts && git commit -m "fix: x" -- src/a.ts && git push'),
       edit(b, '../elsewhere.ts'),
       edit(b, 'trees/fix/src/a.ts'),
       before(b, 'Read', { file_path: path.join(root, 'src', 'a.ts') }),

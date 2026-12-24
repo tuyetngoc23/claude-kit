@@ -21,6 +21,7 @@ import {
   strictest,
   unreadable,
 } from './git-rules-base.mjs';
+import { carried, pushChecks } from './git-rules-commit.mjs';
 
 const PUSH_REFUSED = {
   all: 'pushes every local branch, protected ones included',
@@ -49,7 +50,7 @@ function remoteRef(dst) {
 }
 
 // The remote a command uses when it names none; newer git falls back to the only remote there is.
-function defaultRemote(facts, branch, forPush) {
+export function defaultRemote(facts, branch, forPush) {
   const own = (key) => (branch ? setting(facts, `branch.${branch}.${key}`) : null);
   const configured = forPush
     ? (own('pushremote') ?? setting(facts, 'remote.pushdefault') ?? own('remote'))
@@ -94,11 +95,16 @@ export function push(p, ctx) {
   const mode = (setting(facts, 'push.default') ?? 'simple').toLowerCase();
   const byUpstream = mode === 'upstream' || mode === 'tracking';
   const writes = [];
+  // What the push sends: the commits among it that the remote lacks are looked at below.
+  const sources = has(p, 'tags') ? ['--tags'] : [];
   for (let i = 0; i < specs.length; i++) {
     let text = specs[i].text;
     if (specs[i].dynamic) return unreadable('push', [specs[i]]);
     if (text === 'tag' && i + 1 < specs.length) {
       i++;
+      const unnamed = unreadable('push', [specs[i]]);
+      if (unnamed) return unnamed;
+      sources.push(`refs/tags/${specs[i].text}`);
       found.push(ask('git push would publish a tag.'));
       continue;
     }
@@ -117,6 +123,7 @@ export function push(p, ctx) {
       return deny('git push with ":" or an empty destination does not name one branch to write.');
     if ((src && !REV.test(src)) || (dst !== null && !NAME.test(dst)))
       return deny(`git push: "${specs[i].text}" is not a plain branch, remote or commit name.`);
+    if (src) sources.push(src);
     if (dst === null) {
       if (src === 'HEAD' || src === '@') {
         if (!head.branch)
@@ -153,6 +160,7 @@ export function push(p, ctx) {
     // Under "simple" git sends the branch under its own name or refuses; only "upstream" renames.
     const upstream = byUpstream ? facts.branch(head.branch).upstreamRef : '';
     writes.push({ dst: upstream || head.branch, removes: false, plain: true });
+    sources.push('HEAD');
   }
   for (const { dst, removes, plain } of writes) {
     const target = remoteRef(dst);
@@ -171,7 +179,11 @@ export function push(p, ctx) {
     else if (removes)
       found.push(ask(`git push would delete branch "${target.branch}" on "${remote}".`));
   }
-  return strictest([...found, run(has(p, 'set-upstream') ? { taint: 'upstream' } : {})]);
+  const verdict = strictest([...found, run(has(p, 'set-upstream') ? { taint: 'upstream' } : {})]);
+  // A push to `.` stays in this repository: nothing is published.
+  if (remote === '.') return verdict;
+  const extra = pushChecks(p, ctx, { remote, sources });
+  return carried(strictest([extra.deny, verdict]), extra.ask);
 }
 
 const FETCH_REFUSED = {

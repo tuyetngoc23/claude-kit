@@ -239,6 +239,44 @@
           "default": "ignore",
           "description": "clones: a session that changes files in another clone or worktree of the repository it started in follows the rules of that clone as well: its session queue, its record of who changed what, the note about a file another session changed, and the git rules about the work of other sessions. `ckit` commands then run on the checkout the shell stands in. ignore: only the directory a session started in is looked after."
         },
+        "agentAttribution": {
+          "enum": ["deny", "allow"],
+          "default": "deny",
+          "description": "deny: a commit, merge or tag message of Claude that credits an AI agent (a Co-Authored-By line for Claude or another agent, \"Generated with …\", a Claude-Session line) is refused. allow: such lines pass, for a repository that has to name its tools. A value that is neither is read as deny."
+        },
+        "commitMessage": {
+          "default": "auto",
+          "description": "The form of the subject of a commit Claude makes. auto: the repository's own rule where it has one (commitlint, commitizen or gitlint config, a commit-msg hook, a commit template), which ckit then leaves to the repository; else conventional. conventional: `type(scope): subject` with the type one of feat, fix, chore, docs, refactor, test, perf, style, build, ci, revert, whatever the repository holds. off: no check. An object sets a rule of your own: `types` replaces the list of types, `pattern` is a regular expression the subject has to match, `example` is shown with a refusal.",
+          "anyOf": [
+            { "enum": ["auto", "conventional", "off"] },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "types": { "type": "array", "items": { "type": "string" } },
+                "pattern": { "type": "string" },
+                "example": { "type": "string" }
+              }
+            }
+          ]
+        },
+        "publicHosts": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["github.com"],
+          "description": "Hosts on which a repository can be read by everyone. A repository with a remote on one of them, or on a subdomain, takes commits of Claude only with a noreply address of that host (…@users.noreply.<host>), and the check for leaks there also reports personal data: e-mail addresses, home directory paths, the login name of this machine and policy.privateWords. An empty list switches both off. The list of a later config file replaces an earlier one."
+        },
+        "leaks": {
+          "enum": ["ask", "deny", "off"],
+          "default": "ask",
+          "description": "What happens when a commit or a push of Claude would add lines that look like secrets (keys, tokens, passwords, files such as .env) or, on a public host, like personal data. ask: the user is asked with the list of files and lines, and where nobody can be asked (a headless session, the permission modes dontAsk and bypassPermissions) the command is refused. deny: it is always refused. off: no check. A value that is none of these is read as ask."
+        },
+        "privateWords": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Words that must not reach a public host: names of a company, a project, an internal server. Whole words of three characters or more, upper and lower case alike. Keep them in a config file outside the repository. The entries of all config files add up."
+        },
         "$comment": { "type": "string" }
       }
     },

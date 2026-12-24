@@ -83,6 +83,12 @@ export const DEFAULTS = {
     protectedDirs: [],
     otherCheckoutPorts: 'deny',
     otherCheckouts: 'ignore',
+    // What a commit of Claude may say and hold; see git-rules-commit.mjs.
+    agentAttribution: 'deny',
+    commitMessage: 'auto',
+    publicHosts: ['github.com'],
+    leaks: 'ask',
+    privateWords: [],
   },
   subagentContext: { files: ['AGENTS.md', 'CLAUDE.local.md'] },
   langPolicy: { enabled: true, file: null },
@@ -184,7 +190,7 @@ export function envOverrides(env = process.env) {
 
 // Lists whose entries add up over the layers, where any other list is replaced by a later layer:
 // a branch protected for every project must not drop out because one repository adds its own.
-const ADDED_UP = ['protectedBranches', 'gitRequestWords'];
+const ADDED_UP = ['protectedBranches', 'gitRequestWords', 'privateWords'];
 const strings = (value) =>
   Array.isArray(value) ? value.filter((entry) => typeof entry === 'string') : [];
 

@@ -4,7 +4,9 @@ import path from 'node:path';
 import { gitMode, loadConfig } from './config.mjs';
 import { describeProtected, isProtected, protectedBranches } from './git-branches.mjs';
 import { gitFacts } from './git-facts.mjs';
+import { publicRemote } from './git-identity.mjs';
 import { knowsCommand } from './git-options.mjs';
+import { commitSettings, repositoryRule } from './git-rules-commit.mjs';
 import { judgeGitWrite } from './git-rules.mjs';
 import { sharesOf } from './ledger.mjs';
 import { otherSessions } from './overlap.mjs';
@@ -38,6 +40,8 @@ const FED_ADD =
   'The files for git add come from xargs or find, so ckit cannot show which ones it would stage.';
 const ALSO_UNASKED = "The user's message for this turn did not ask for a git operation either.";
 const OWN_WAY = 'If the user wants it anyway, they run it themselves with `! git …`.';
+const NOBODY =
+  'Only the user can decide this, and this session runs without one (headless), so the command is refused. Do not work around it: put the list in your report.';
 
 // The answer for a git write: `allow` (ckit stays silent), `ask` or `deny`, with the reason.
 // Make one gate per command line: it remembers what an earlier git command of the line changes.
@@ -51,6 +55,8 @@ export function gitRulesFor({
   peers = otherSessions,
   shares = sharesOf,
   clock = Date.now,
+  // A headless run answers a hook's question by itself: only here a person is known to answer.
+  attended = process.env.CLAUDE_CODE_SESSION_ATTENDED !== '0',
 } = {}) {
   let taint = null;
   let deadline = null;
@@ -75,7 +81,25 @@ export function gitRulesFor({
     let verdict = everywhere(call, deps);
     if (call.fed) verdict = stricter(verdict, { tier: 'ask', reason: FED_ADD });
     if (verdict.taint && verdict.tier !== 'deny') taint = verdict.taint;
-    return answer(call.sub, verdict, request);
+    return answer(call.sub, verdict, request, attended);
+  };
+}
+
+// What a commit of Claude has to keep to in one directory's repository, for the session start,
+// `ckit doctor` and `ckit leaks`. `remote`: the remote on a public host, with the address in use.
+export function commitRulesInForce(dir = ROOT, { facts = gitFacts, config = configOf } = {}) {
+  const read = facts(dir);
+  const where = read.location();
+  const top = where.top ?? where.gitDir;
+  const settings = config(top);
+  const rules = commitSettings(settings.policy);
+  const remote = top && rules.hosts.length ? publicRemote(read.remoteUrls(), rules.hosts) : null;
+  return {
+    repository: Boolean(top),
+    mode: gitMode(settings.policy?.git),
+    rules,
+    message: repositoryRule({ facts: read, rules }),
+    remote: remote && { ...remote, ...read.ident() },
   };
 }
 
@@ -194,6 +218,10 @@ function inDirectory(dir, call, deps) {
       mixed: view.mixed,
       othersStage: view.othersStage,
       prefix: (where.top && below(where.top, canonical(dir))) || '',
+      // For the checks on what a commit says, shows and holds (git-rules-commit.mjs).
+      rules: commitSettings(settings.policy),
+      env: call.env ?? [],
+      dir,
     },
   );
   return verdict.protected ? { ...verdict, patterns } : verdict;
@@ -239,13 +267,15 @@ function below(top, dir) {
   return rel.startsWith('..') || path.isAbsolute(rel) ? null : toPosix(rel);
 }
 
+// Of two questions the one that needs a person stands: it carries the list they decide on.
 function stricter(a, b) {
-  const worst = RANK[b.tier] > RANK[a.tier] ? b : a;
+  const tied = RANK[b.tier] === RANK[a.tier] && b.person && !a.person;
+  const worst = RANK[b.tier] > RANK[a.tier] || tied ? b : a;
   const taint = a.taint ?? b.taint;
   return taint && !worst.taint ? { ...worst, taint } : worst;
 }
 
-function answer(sub, verdict, request) {
+function answer(sub, verdict, request, attended) {
   if (verdict.tier === 'read') return ALLOW;
   if (verdict.tier === 'deny') {
     const list = verdict.patterns
@@ -254,6 +284,8 @@ function answer(sub, verdict, request) {
     return { decision: 'deny', reason: `${verdict.reason}${list}` };
   }
   if (verdict.tier === 'ask') {
+    if (verdict.person && !attended)
+      return { decision: 'deny', reason: `${verdict.reason}\n${NOBODY}` };
     const reason = request.requested ? verdict.reason : `${verdict.reason} ${ALSO_UNASKED}`;
     return { decision: 'ask', reason };
   }

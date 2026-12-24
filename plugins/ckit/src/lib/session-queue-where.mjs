@@ -64,12 +64,12 @@ export function ckitWords(program, args) {
   return program === 'node' && path.basename(args[0] ?? '') === 'ckit' ? args.slice(1) : null;
 }
 
-// ckit commands that only report: its usage and version, the queue, the state of the guard and
-// the help of `verify`. Other commands do not all stop at `--help`.
+// ckit commands that only report: its usage and version, the queue, the leaks, the state of the
+// guard and the help of `verify`. Other commands do not all stop at `--help`.
 export function ckitReports(words) {
   const [first, second] = words;
   if (first === undefined || /^(-h|--help|help|-v|--version)$/.test(first)) return true;
-  if (words.find((word) => !word.startsWith('-')) === 'queue') return true;
+  if (words.find((word) => !word.startsWith('-')) === 'queue' || first === 'leaks') return true;
   const own = words.includes('--') ? words.slice(0, words.indexOf('--')) : words;
   if (first === 'verify') return own.includes('--help') || own.includes('-h');
   return first === 'guard' && second === 'status';
