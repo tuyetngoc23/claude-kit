@@ -14,11 +14,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         node: [20, 22, 24, 26]
-        # GitHub's arm64 Macs are short of capacity and cancel jobs that never got a runner: macOS
-        # runs one job less until that is over. Ubuntu runs Node 24 and the path macOS takes.
-        exclude:
-          - os: macos-latest
-            node: 24
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
