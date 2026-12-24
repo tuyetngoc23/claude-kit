@@ -75,6 +75,18 @@ describe('job notes', () => {
     assert.deepEqual(noted(), ['plain-4242.json']);
   });
 
+  test('a helper the runner itself has running is no part of its job', () => {
+    jobs.noteJob(NOTE);
+    // The runner asks `lsof` or `ps` about its job now and then: a look may catch one of them.
+    const withHelper = () => [...rows(), row(4310, 4242, 40)];
+    const both = machine({ 4242: 'runner-start', 4300: 'leader-start' });
+    const [job] = jobs.plainJobs({ ...both, rows: withHelper });
+    assert.deepEqual([job.pids, job.currentMB], [[4300, 4301], 500]);
+    // Without the process that led the job, everything below the runner is taken for it.
+    const [bare] = jobs.plainJobs({ ...machine({ 4242: 'runner-start' }), rows: withHelper });
+    assert.deepEqual([bare.group, bare.pids], [0, [4300, 4310, 4301]]);
+  });
+
   test('a note is cleared once neither process is the one it names', () => {
     jobs.noteJob(NOTE);
     assert.deepEqual(jobs.plainJobs(machine({ 4242: 'another', 4300: 'another' })), []);

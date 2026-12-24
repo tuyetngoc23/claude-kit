@@ -41,6 +41,7 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 - Session queue, with `policy.otherCheckouts: "clones"`: two sessions that wait for a file of each other through the queues of two clones no longer wait for each other forever. The one that came first goes on and is told to keep the changes of the other.
 - herdr profile: an Antigravity pane that waited for a permission to read, change or create a file, or for the review of a plan, showed as idle or done, like a pane whose turn is over. The rules herdr downloads for Antigravity know only the dialog for a shell command; the rules file and the signal under "Added" cover the rest.
 - herdr profile: the label `🔐 permission` never showed on an Antigravity pane. The hook listened for a tool named `ask_permission`, which Antigravity does not have: the permission dialog belongs to the tool that needs it.
+- Memory guard, on a machine without systemd (macOS): a job was taken to be everything that ran below its runner, so a look that came while the runner asked `lsof` or `ps` about the job counted that helper too. `ckit guard release` then reported a process more than the job had, and the job's memory was read that much too high. A job is now the process that leads it and what that process started.
 
 ### Upgrade notes
 
