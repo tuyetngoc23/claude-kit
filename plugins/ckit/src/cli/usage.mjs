@@ -1,10 +1,10 @@
 // ckit usage [--days <n>] [--since <date>] [--until <date>] [--here] [--config-dir <dir>] [--json]
 //   Where the tokens of Claude Code sessions went, read from their transcripts.
 import path from 'node:path';
+import { defaultConfigDir } from '../lib/claude-settings.mjs';
 import { tilde } from '../lib/installs.mjs';
-import { defaultConfigDir } from '../lib/model-presets.mjs';
-import { agentsOf, headOf, listTranscripts, readEvents } from '../lib/transcript.mjs';
-import { callsOf, dayOf, priceOf, summarize } from '../lib/usage.mjs';
+import { agentsOf, headOf, listTranscripts, modelCallsOf, readEvents } from '../lib/transcript.mjs';
+import { callsOf, dayOf, ownCallsOf, priceOf, summarize } from '../lib/usage.mjs';
 import { dateOf, join, row, sessionsHere, share, short, Stop } from './report.mjs';
 
 const USAGE = `usage: ckit usage [--days <n>] [--since <date>] [--until <date>] [--here] [--config-dir <dir>] [--json]
@@ -103,7 +103,8 @@ function read({ id, file }, head, seen) {
     calls: callsOf(readEvents(own, UNREAD), seen).calls.map(atEffort(meta.effort ?? null)),
   }));
   const project = head.cwd ?? path.basename(path.dirname(file));
-  return { id, project, agents, ...callsOf(readEvents(file, UNREAD), seen) };
+  const own = ownCallsOf(modelCallsOf(file), seen);
+  return { id, project, agents, own, ...callsOf(readEvents(file, UNREAD), seen) };
 }
 
 // An agent whose answers name no effort ran at the one Claude Code noted when it started.
@@ -184,6 +185,7 @@ function render(summary, configDir) {
       ),
     );
   if (summary.agents.requests) listed('agents', agentTexts(summary.agents, by));
+  if (summary.own.requests) listed('own requests', ownTexts(summary.own, by));
   lines.push(row('context', contextText(summary.context)));
   if (summary.plans.approved) lines.push(row('plans', planText(summary.plans)));
   lines.push(
@@ -198,11 +200,12 @@ function render(summary, configDir) {
   return lines;
 }
 
-const shown = (rows, text) =>
-  join([
-    ...rows.slice(0, SHOWN).map(text),
-    rows.length > SHOWN ? `${rows.length - SHOWN} more` : '',
-  ]);
+const capped = (rows, text) => [
+  ...rows.slice(0, SHOWN).map(text),
+  ...(rows.length > SHOWN ? [`${rows.length - SHOWN} more`] : []),
+];
+
+const shown = (rows, text) => join(capped(rows, text));
 
 const dayText = ({ key, requests, tokens: read, usd: cost }) =>
   join([key, many(requests, 'request'), `${tokens(read)} tokens`, cost > 0 ? usd(cost) : '']);
@@ -222,14 +225,24 @@ function agentTexts(agents, by) {
     `${by.of(agents)} of the ${by.unit}`,
     `${many(agents.requests, 'request')} in ${many(runs, 'run')}`,
   ]);
-  const rows = agents.rows
-    .slice(0, SHOWN)
-    .map(
-      (part) =>
-        `${part.type} on ${short(part.model)} at ${part.effort ?? 'unrecorded effort'} ×${part.runs} · ${by.each(part, part.runs)} a run`,
-    );
-  const rest = agents.rows.length > SHOWN ? [`${agents.rows.length - SHOWN} more`] : [];
-  return [head, ...rows, ...rest];
+  const rows = capped(
+    agents.rows,
+    (part) => `${part.type} on ${ranOn(part)} ×${part.runs} · ${by.each(part, part.runs)} a run`,
+  );
+  return [head, ...rows];
+}
+
+const ranOn = ({ model, effort }) => `${short(model)} at ${effort ?? 'unrecorded effort'}`;
+
+// What Claude Code asked the model for on its own: `compact` is the summary of a compaction.
+function ownTexts(own, by) {
+  const head = join([`${by.of(own)} of the ${by.unit}`, many(own.requests, 'request')]);
+  const rows = capped(
+    own.rows,
+    (part) =>
+      `${part.source ?? 'unnamed'} on ${ranOn(part)} ×${part.requests} · ${by.each(part, part.requests)} a request`,
+  );
+  return [head, ...rows];
 }
 
 const contextText = ({ mean, start, compactions }) =>

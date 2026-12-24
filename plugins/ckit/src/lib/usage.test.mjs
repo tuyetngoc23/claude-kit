@@ -1,7 +1,7 @@
 // Run: node --test src/lib/usage.test.mjs
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { callsOf, costOf, dayOf, priceOf, summarize } from './usage.mjs';
+import { callsOf, costOf, dayOf, ownCallsOf, priceOf, summarize } from './usage.mjs';
 
 // Local time, like the days of the report.
 const at = (day, seconds = 0) => new Date(2026, 0, day, 10, 0, seconds).getTime();
@@ -29,15 +29,35 @@ const agent = (id, when, usage, extra = {}) =>
 // Millionths of a dollar: sums of prices are not exact in floating point.
 const micro = (value) => Math.round(value * 1e6);
 const OPUS = 'claude-opus-5-5';
+const HAIKU = 'claude-haiku-5-5';
 
 describe('list prices', () => {
-  test('a model is priced by the start of its name, the longer name first', () => {
+  test('a model is priced by its own name, with or without the date of a snapshot', () => {
     assert.deepEqual(priceOf('claude-opus-5-5'), [4, 20, 0.2, 5, 8]);
     assert.deepEqual(priceOf('claude-opus-5-5-20261001'), [4, 20, 0.2, 5, 8]);
+    assert.deepEqual(priceOf('claude-opus-5-6'), [4, 20, 0.2, 5, 8]);
+    assert.deepEqual(priceOf('claude-sonnet-5-6'), [2, 10, 0.1, 2.5, 4]);
     assert.deepEqual(priceOf('claude-opus-5'), [5, 25, 0.5, 6.25, 10]);
-    assert.deepEqual(priceOf('claude-haiku-5-5'), [0.1, 0.5, 0.01, 0.125, 0.2]);
-    for (const unknown of ['claude-test-1', 'opus', '', null, undefined])
-      assert.equal(priceOf(unknown), null, String(unknown));
+    assert.deepEqual(priceOf('claude-opus-4-5-20251101'), [5, 25, 0.5, 6.25, 10]);
+    assert.deepEqual(priceOf('claude-opus-4-20250514'), [15, 75, 1.5, 18.75, 30]);
+    assert.deepEqual(priceOf('claude-fable-5-2'), priceOf('claude-mythos-5-2'));
+    assert.deepEqual(priceOf(HAIKU), [0.1, 0.5, 0.01, 0.125, 0.2]);
+    // A version without a row is not priced as the one its name begins with.
+    const unknown = ['claude-opus-5-7', 'claude-opus-5-6-fast', 'claude-test-1', 'opus', ''];
+    for (const name of [...unknown, null, undefined])
+      assert.equal(priceOf(name), null, String(name));
+  });
+
+  test('a long prompt costs more where the list says so, each request on its own', () => {
+    assert.deepEqual(priceOf(HAIKU, 100000), [0.1, 0.5, 0.01, 0.125, 0.2]);
+    assert.deepEqual(priceOf(HAIKU, 100001), [0.5, 2.5, 0.05, 0.625, 1]);
+    assert.deepEqual(priceOf(OPUS, 900000), [4, 20, 0.2, 5, 8]);
+    // What a request took from the cache and added to it is part of its prompt.
+    assert.equal(micro(costOf(counts(40000, 1000, 50000, 10000), HAIKU)), 6250);
+    assert.equal(micro(costOf(counts(40002, 1000, 50000, 10000), HAIKU)), 31251);
+    // A sum of many requests is priced by the length the caller names.
+    assert.equal(micro(costOf(counts(1e6, 0), HAIKU)), 500000);
+    assert.equal(micro(costOf(counts(1e6, 0), HAIKU, 0)), 100000);
   });
 
   test('each kind of token has its price, and a cache write kept for an hour costs more', () => {
@@ -122,6 +142,39 @@ describe('callsOf', () => {
     assert.equal(later.continued, true);
     // The answer of an agent alone does not make a session the continuation of another.
     assert.equal(callsOf([ofAgent], seen).continued, false);
+  });
+});
+
+// A request Claude Code made on its own, as `modelCallsOf` reads it.
+const kept = (id, when, usage, extra = {}) => ({
+  id,
+  at: when,
+  source: 'compact',
+  model: OPUS,
+  effort: 'max',
+  usage,
+  ...extra,
+});
+
+describe('ownCallsOf', () => {
+  test('a request Claude Code made on its own is a request beside the conversation', () => {
+    const seen = new Set();
+    const records = [
+      kept('req_1', at(5, 6), counts(15000, 14000, 290000), { model: 'claude-opus-5-6' }),
+      kept('req_2', at(5, 9), counts(1, 1), { model: null, effort: null }),
+    ];
+    const brief = (call) => [call.at, call.source, call.side, call.mode, call.model, call.effort];
+    const calls = ownCallsOf(records, seen);
+    assert.deepEqual(calls.map(brief), [
+      [at(5, 6), 'compact', true, null, 'claude-opus-5-6', 'max'],
+      [at(5, 9), 'compact', true, null, null, null],
+    ]);
+    const [first, unknown] = calls;
+    assert.deepEqual([first.context, first.output, micro(first.usd)], [305000, 14000, 398000]);
+    assert.equal(unknown.usd, null);
+    // A session that continues another may keep the same request again.
+    assert.deepEqual(ownCallsOf(records, seen), []);
+    assert.deepEqual(ownCallsOf([]), []);
   });
 });
 
@@ -265,6 +318,57 @@ describe('summarize', () => {
     // A model without a list price is left out on both sides.
     const { sessions, usd, counted } = summary.recorded;
     assert.deepEqual([sessions, micro(usd), micro(counted)], [1, 500000, 500000]);
+  });
+
+  test('a request Claude Code made on its own counts in every sum and is listed by its kind', () => {
+    const compacted = counts(10000, 5000, 200000);
+    const session = {
+      id: 'gggggggg-7',
+      project: '/w/app',
+      agents: [],
+      own: ownCallsOf([
+        kept('r1', at(5, 2), compacted),
+        kept('r2', at(5, 3), compacted),
+        kept('r3', at(5, 4), counts(100, 100), { source: 'title', effort: null }),
+        kept('r4', at(9, 1), compacted),
+      ]),
+      ...callsOf([answer('g1', at(5, 1), counts(0, 1000, 100000))]),
+    };
+    const { total, own, agents, modes, context, top } = summarize([session], range);
+    assert.deepEqual(
+      [total.requests, total.tokens, micro(total.usd)],
+      [4, 531200, 40000 + 360000 + 2400],
+    );
+    const { rows, ...sums } = own;
+    assert.deepEqual(
+      { ...sums, usd: micro(sums.usd) },
+      { requests: 3, tokens: 430200, usd: 362400 },
+    );
+    assert.deepEqual(
+      rows.map((row) => ({ ...row, usd: micro(row.usd) })),
+      [
+        { source: 'compact', model: OPUS, effort: 'max', requests: 2, tokens: 430000, usd: 360000 },
+        { source: 'title', model: OPUS, effort: null, requests: 1, tokens: 200, usd: 2400 },
+      ],
+    );
+    // No agent made them, and they are no request of the main thread.
+    assert.deepEqual([agents.requests, agents.rows], [0, []]);
+    assert.deepEqual(brief(modes), [[null, 1, 101000, 40000]]);
+    assert.deepEqual([context.mean, top[0].requests], [100000, 4]);
+    // A session of a Claude Code that kept none has none.
+    assert.deepEqual(summary.own, { requests: 0, tokens: 0, usd: 0, rows: [] });
+  });
+
+  test('the tokens Claude Code counted for a session are priced as short prompts', () => {
+    const sums = [{ model: HAIKU, usd: 0.2, usage: counts(1e6, 0, 1e6) }];
+    const session = {
+      id: 'ffffffff-6',
+      project: '/w/app',
+      agents: [],
+      ...callsOf([answer('f1', at(5, 1), counts(1, 1)), { type: 'cost', models: sums }]),
+    };
+    const { usd, counted } = summarize([session]).recorded;
+    assert.deepEqual([micro(usd), micro(counted)], [200000, 110000]);
   });
 
   test('only what lies in the range counts', () => {

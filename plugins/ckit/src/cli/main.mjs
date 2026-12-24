@@ -14,7 +14,6 @@ const COMMANDS = {
   cache:
     'Show what Claude Code and other agents keep on disk, remove leftovers nothing uses; clean',
   map: 'Print a live project snapshot; `map init` creates local reference notes',
-  model: 'Switch model presets (which model plans, advises, implements): status, use, off',
   herdr:
     "Apply ckit's herdr profile (sidebar rows, wait labels, session restore): status, apply, off",
   queue: 'Show which sessions take turns in this directory and why one waits; release',

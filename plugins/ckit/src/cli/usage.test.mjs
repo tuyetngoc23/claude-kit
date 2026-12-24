@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { answered, modelCall, writeTranscript } from '../lib/transcript-fixture.mjs';
 
 const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ckit-usage-')));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -106,7 +107,15 @@ save('-w-elsewhere', SECOND, [
   began(elsewhere, 6),
   said('b1', 6, 1, read(5, 5, 990), { effort: undefined, model: 'claude-test-1' }),
 ]);
-save('-w-app', THIRD, [began(repo, 9), said('c1', 9, 1, read(0, 0, 1000))]);
+const third = save('-w-app', THIRD, [began(repo, 9), said('c1', 9, 1, read(0, 0, 1000))]);
+// Claude Code compacted the third session once; a second try was never answered.
+writeTranscript(
+  path.join(third.replace(/\.jsonl$/, ''), 'subagents', 'model-calls', 'calls.jsonl.record'),
+  [
+    ...modelCall('k1', at(9, 2), answered('req_k1', read(15000, 14000, 290000))),
+    ...modelCall('k2', at(9, 3), { requestId: 'req_k2', isAnswered: false, status: 529 }),
+  ],
+);
 // A session that continues the first one repeats its answers before it adds its own.
 save('-w-app', FORK, [began(repo, 5), ...planned, said('f1', 7, 1, read(0, 1000, 50000))]);
 
@@ -178,6 +187,31 @@ describe('ckit usage', () => {
       /^top sessions bbbbbbbb · 2026-01-06 · \S*elsewhere · 1 request · 1K tokens$/,
     );
     assert.equal(rows.length, 10);
+  });
+
+  test('a request Claude Code made on its own is counted, and listed by what it was for', () => {
+    const { code, out, err } = usage('--since', '2026-01-09', '--until', '2026-01-10');
+    assert.deepEqual([code, err], [0, '']);
+    const [title, ...rows] = lines(out);
+    assert.match(title, /^ckit usage: 2026-01-09 · 1 session under /);
+    assert.deepEqual(rows.slice(0, 10), [
+      'total        2 requests · 320K tokens · $0.398 at list prices',
+      '             input 15K · output 14K · cache read 291K · cache write 0',
+      'by day       2026-01-09 · 2 requests · 320K tokens · $0.398',
+      'by model     opus-5-6 · 50% of the requests · 100% of the cost · 319K tokens · $0.398 a request',
+      '             opus-5-5 · 50% of the requests · 0% of the cost · 1K tokens · $0.000 a request',
+      'by effort    of the cost: max 100%',
+      'by mode      of the cost on the main thread: not recorded 100%',
+      'own requests 100% of the cost · 1 request',
+      '             compact on opus-5-6 at max ×1 · $0.398 a request',
+      'context      a request of the main thread reads 1K tokens on average · the first request of a session 1K (median) · 0 compactions',
+    ]);
+    const { own, total } = JSON.parse(usage('--json', '--since', '2026-01-09').out);
+    assert.deepEqual([own.requests, own.tokens, total.requests], [1, 319000, 2]);
+    assert.deepEqual(
+      own.rows.map((part) => [part.source, part.model, part.effort, part.requests]),
+      [['compact', 'claude-opus-5-6', 'max', 1]],
+    );
   });
 
   test('--json gives the numbers', () => {

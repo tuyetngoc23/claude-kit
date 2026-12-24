@@ -11,16 +11,19 @@ import {
   headOf,
   lastPromptId,
   listTranscripts,
+  modelCallsOf,
   planStart,
   promptTrail,
   readEvents,
 } from './transcript.mjs';
 import {
+  answered,
   aside,
   clearHead,
   derivedFrom,
   filler,
   interrupted,
+  modelCall,
   notified,
   planHead,
   planPrompt,
@@ -323,6 +326,38 @@ describe('where transcripts are', () => {
       { file: path.join(dir, 'agent-x2.jsonl'), meta: {} },
     ]);
     assert.deepEqual(agentsOf(path.join(project, 'none.jsonl')), []);
+  });
+
+  test('a request Claude Code made on its own is kept beside the agents, with its answer', () => {
+    const kept = path.join(project, 'aaaaaaaa-1111', 'subagents', 'model-calls');
+    const counted = {
+      input_tokens: 10,
+      output_tokens: 20,
+      cache_read_input_tokens: 300,
+      cache_creation_input_tokens: 4,
+      cache_creation: { ephemeral_1h_input_tokens: 4 },
+    };
+    const usage = { input: 10, output: 20, cacheRead: 300, cacheWrite: 4, cacheWriteHour: 4 };
+    const [sentA, promptA, cameA] = modelCall('a', at(1), answered('req_a', counted));
+    const agent = { model: 'claude-haiku-5-5', output_config: { effort: 'high' } };
+    const [sentB, promptB, cameB] = modelCall('b', at(2), answered('req_b', counted), agent);
+    // An answer that never came has no token counts.
+    const failed = modelCall('c', at(3), { requestId: 'req_c', isAnswered: false, status: 529 });
+    const [, , lost] = modelCall('d', at(4), answered('req_d', counted));
+    // The second request was sent before the first one was answered.
+    const first = [sentA, promptA, sentB, promptB, cameA, cameB];
+    const rest = [...failed, { ...lost, parentUuid: 'not-kept' }, 'not json at all'];
+    write(path.join(kept, 'calls.jsonl.record'), [...first, ...rest]);
+    const main = { source: 'compact', model: 'claude-opus-5-6', effort: 'max', usage };
+    assert.deepEqual(modelCallsOf(file), [
+      { id: 'req_a', at: ms(1), ...main },
+      { id: 'req_b', at: ms(2), ...main, model: 'claude-haiku-5-5', effort: 'high' },
+      // What an answer was asked with is unknown when the request is not in the file.
+      { id: 'req_d', at: ms(4), ...main, model: null, effort: null },
+    ]);
+    assert.deepEqual(modelCallsOf(path.join(project, 'none.jsonl')), []);
+    // The folder holds no transcript of an agent.
+    assert.equal(agentsOf(file).length, 2);
   });
 });
 

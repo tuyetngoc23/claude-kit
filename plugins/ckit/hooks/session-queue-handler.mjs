@@ -9,6 +9,8 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 // Every mode a config can name. A session in another mode is looked at only while it has a ticket.
 const QUEUE_MODES = new Set(['acceptEdits', 'auto', 'bypassPermissions', 'dontAsk']);
+// A turn ends in one of three ways: Claude is done, the request failed, or the turn was interrupted.
+const TURN_ENDS = new Set(['Stop', 'StopFailure', 'Interrupt']);
 const TICKET = /^\d+\.json$/;
 const STOP_GIT_MS = 5000;
 const STOP_RACE_MS = 2000;
@@ -48,7 +50,7 @@ function anyTicketAnywhere() {
 
 export async function run(input, env = process.env) {
   const event = input?.hook_event_name;
-  if (event !== 'PreToolUse' && event !== 'Stop' && event !== 'StopFailure') return;
+  if (event !== 'PreToolUse' && !TURN_ENDS.has(event)) return;
   if (!AWAY && (await elsewhere(input, env))) return;
   return here(input, env);
 }

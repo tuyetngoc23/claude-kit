@@ -10,7 +10,7 @@ const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ckit-herdr-p
 process.env.CLAUDE_KIT_STATE_DIR = path.join(base, 'state');
 const profile = await import('./herdr-profile.mjs');
 const { tomlSet } = await import('./toml-edit.mjs');
-const { SettingsError } = await import('./model-presets.mjs');
+const { SettingsError } = await import('./claude-settings.mjs');
 const { shortHash } = await import('./root.mjs');
 
 const DAY = 24 * 60 * 60 * 1000;

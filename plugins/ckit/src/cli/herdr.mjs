@@ -1,6 +1,7 @@
 // ckit herdr [status] | apply [--colors truecolor|ansi] | off | decline | pane-colors [256|truecolor]
 // Applies ckit's herdr profile to this machine, or takes it out again.
 import path from 'node:path';
+import { SettingsError } from '../lib/claude-settings.mjs';
 import {
   agyHere,
   agySignal,
@@ -24,7 +25,6 @@ import {
 } from '../lib/herdr-profile.mjs';
 import { savedResumes } from '../lib/herdr-resume.mjs';
 import { tilde } from '../lib/installs.mjs';
-import { SettingsError } from '../lib/model-presets.mjs';
 import { MODES, paneColors, setPaneColors } from '../lib/pane-colors.mjs';
 import { shellName } from '../lib/shell-block.mjs';
 

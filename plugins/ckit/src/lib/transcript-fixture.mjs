@@ -65,6 +65,39 @@ export const clearHead = (from) => [
   aside(null),
 ];
 
+// What Claude Code keeps of a request it makes on its own, such as a compaction: what it sent,
+// the prompt and what came back, each record the child of the one before.
+export function modelCall(key, timestamp, came, sent = {}) {
+  const record = (uuid, parentUuid, own) => ({
+    parentUuid,
+    isSidechain: true,
+    agentId: 'model-calls',
+    ...own,
+    uuid,
+    timestamp,
+  });
+  const attached = (part) => ({
+    attachment: { type: 'model_call', source: 'compact', ...part },
+    type: 'attachment',
+  });
+  const request = { model: 'claude-opus-5-6', output_config: { effort: 'max' }, ...sent };
+  const prompt = { role: 'user', content: 'Summarize the conversation.' };
+  return [
+    record(`${key}-sent`, null, attached({ sent: request })),
+    record(`${key}-prompt`, `${key}-sent`, { type: 'user', message: prompt, isMeta: true }),
+    record(`${key}-came`, `${key}-prompt`, attached({ came })),
+  ];
+}
+
+// The answer to such a request; `usage` as the API names the token counts.
+export const answered = (requestId, usage) => ({
+  requestId,
+  isAborted: false,
+  isAnswered: true,
+  stop_reason: 'end_turn',
+  usage,
+});
+
 export function writeTranscript(file, records) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lines = records.map((record) =>

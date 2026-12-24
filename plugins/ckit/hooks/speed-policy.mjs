@@ -2,8 +2,8 @@
 // ckit hook: states the speed policy at SessionStart and to every subagent, and tells the user when
 // effort, model or context do not fit the phase. It only informs: no decision, always exit 0.
 import { fileURLToPath } from 'node:url';
+import { defaultConfigDir, readSettings, settingsFile } from '../src/lib/claude-settings.mjs';
 import { loadConfig } from '../src/lib/config.mjs';
-import { defaultConfigDir, readSettings, settingsFile } from '../src/lib/model-presets.mjs';
 import { readPolicyText } from '../src/lib/policy-text.mjs';
 import { contextAtEnd } from '../src/lib/transcript.mjs';
 

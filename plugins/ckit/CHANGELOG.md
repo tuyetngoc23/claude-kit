@@ -20,6 +20,10 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 - `ckit leaks [--staged | --outgoing [<remote>] | --all] [--json]` runs that check by hand and exits 1 when it finds something. The check of `ckit stage` gets a `staged leaks` section when what was staged would be asked about at the commit.
 - `install.sh` adds `"attribution": { "commit": "", "pr": "", "sessionUrl": false }` to `settings.json` when the key is not set, so that Claude Code stops asking Claude for a line that credits it in commits and pull requests. A value of yours is kept and named.
 - `ckit doctor` has a `commit rules` line with what is in force, a line for the address in use where a remote is on a public host, and the state of Claude Code's `attribution` setting. The session start states the two new rules, with a line for what is special in the repository: its own rule for messages, a public host, a check that is switched off.
+- The hooks run on `Interrupt`, the event Claude Code 2.1.335 and newer fire when a turn is stopped, with Esc for example; no Stop hook runs then. The memory guard stops the job of a guarded command whose runner could not end it: Claude Code kills a command you stopped that is still there after a second and a half (seen with 2.1.358), so the hook looks once at the interrupt and once after that kill. The session queue marks the turn as over and drops the watch of the command that was stopped. In a herdr pane the labels of a question, a permission prompt and a place in the queue go at once; they used to stay until the next message. An older Claude Code ignores the event.
+- `ckit usage` counts the requests Claude Code makes on its own. The request that compacts a conversation is in no transcript: Claude Code keeps it in a file beside the session's agents (`subagents/model-calls/`, seen from version 2.1.339 on). These requests are part of every total now, and the report has an `own requests` section with their share of the cost and one row for each purpose, model and effort; `--json` has them under `own`. One such request is about as large as the conversation it sums up.
+- `ckit usage` has prices for Sonnet 5.6, Sonnet 5, Sonnet 4.6, Haiku 4.5, Fable 5 and the Mythos names, and prices a Haiku 5.5 request whose prompt is over 100,000 tokens at the higher rate of such a request.
+- `ckit doctor` has a line for an `advisorModel` that is still set in the `settings.json` of the config directory: it names the file and says from when Claude Code ignores the key.
 
 ### Changed
 
@@ -38,9 +42,16 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 - With `policy.otherCheckouts: "clones"`, a command line that stands in another clone may name a local URL served from that clone; a line that stays where the session was opened is refused as before.
 - herdr profile, Antigravity: the permission label names the tools that have started and not ended (`🔐 permission · run_command, read_file`), and a question that is open goes before them. The hook block runs before and after every tool, at every model call and at the end of a turn, and the script keeps the open calls as empty files in `~/.local/state/claude-kit/herdr/agy/`. The hook before a tool is installed only for Antigravity CLI 1.5.30 or newer, where a hook that returns no decision leaves the tool to the usual permission checks; `apply` and `status` say when it was left out.
 - `git push <remote> tag <name>` with a name that comes from a variable is refused, as a branch from a variable is; it was a prompt.
+- `ckit usage` looks a price up by the exact name of a model version; a date at the end of the name is left out. A version ckit does not know yet is counted in tokens only and named in a note. It used to take the price of an older version whose name it begins with.
+- The "Opus Plan Mode" row that `install.sh` adds to `/model` reads "Use Opus in plan mode, Sonnet otherwise". `install.sh` replaces the text ckit wrote before, which named the advisor, and keeps a text of your own.
+
+### Removed
+
+- Model presets: the command `ckit model`, the skill `/ckit:model-presets` and the session guard's prompt for `ckit model use` and `ckit model off`. A preset paired Claude Code's plan-mode model switch with its advisor, and Claude Code has deprecated the advisor: it is off from 5 January 2027 UTC, or from 20 January 2027 for Enterprise organizations billed through AWS Marketplace, on Claude Platform on AWS and on Claude Models on Google Cloud, and the `advisorModel` setting does nothing after that. Without its advisor a preset is one `/model` pick. The "Opus Plan Mode" row in `/model` stays; the README section of that name says what it does.
 
 ### Fixed
 
+- `ckit usage` priced Opus 5.6 as Opus 5: input and output a quarter too high, cache reads two and a half times too high. For a week of sessions the `claude code` row, which prices Claude Code's own token counts with ckit's table, stood 21% above what Claude Code had priced them at; the two agree now. Opus 4.1 and Opus 4 were priced as Opus 4.5, at a third of their price.
 - Session queue: a session whose turn was over kept its place for as long as a shell command it had started in the background ran, which could be hours. Claude Code reports that state as `shell`; it counts as a turn that is over now.
 - Session queue: the ticket of a session that had exited stayed in the queue, and was named to the others as at work, while fewer sessions than places were in it. It is removed at the next call of any session in the directory.
 - Session queue: a session that got its place late could be let in while another one ran a command that needs the directory to itself.
@@ -59,6 +70,11 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 - In a repository with a remote on github.com, set a noreply address before Claude commits (`git config user.email <id>+<name>@users.noreply.github.com`; GitHub shows it in its e-mail settings). `ckit doctor` says whether the address in use is one. `"publicHosts": []` switches the check off.
 - Expect a prompt where a commit adds something that looks like a secret, test data included: answer it, or put such values together at run time. `"leaks": "off"` switches the check off for a repository, and `policy.privateWords` in a config file outside the repository names what must not reach a public host.
 - A git policy text of your own (`~/.config/claude-kit/git-policy.md`) replaces the bundled one and says nothing about commit messages and leaks: take the two lines over from `hooks/git-policy.md`.
+- `ckit model` is gone. A config directory in which a preset is on (`ckit doctor` shows an `advisorModel` line for it) runs as before until Claude Code turns the advisor off. Tidy it up by hand: pick a model with `/model`, delete the `advisorModel` line from its `settings.json`, and delete `~/.local/state/claude-kit/model-presets.json`. Or run `ckit model off` there before you update.
+- Run `install.sh` again for each config directory to renew the text of the "Opus Plan Mode" row.
+- The `Interrupt` hooks reach a session that was started, or ran `/reload-plugins`, after the update. `claude plugin validate --strict` needs Claude Code 2.1.335 or newer from this release on.
+- `ckit usage` gives other numbers than before for the same days: less for Opus 5.6, and more where conversations were compacted. To compare two periods, run the report for both with this version. A script that reads `--json` finds the new key `own`; the other keys keep their meaning, and `agents` leaves the own requests out.
+- Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5 and the models after them start at effort `medium`, and Claude Code ignores a top-level `effortLevel` in the user settings for them. Where you count on a higher level, set it with `/effort` for each model; a level saved for Opus 5.5 or Sonnet 5.5 does not carry over to 5.6.
 
 ## [0.3.0] - 2026-12-07
 

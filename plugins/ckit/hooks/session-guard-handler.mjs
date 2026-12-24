@@ -19,7 +19,6 @@ import {
   saveBaseline,
   toRepoPath,
 } from '../src/lib/manifest.mjs';
-import { MODEL_CHANGE } from '../src/lib/model-presets.mjs';
 import { evaluateCommand } from '../src/lib/policy.mjs';
 import { readPolicyText } from '../src/lib/policy-text.mjs';
 import { QUEUE_CHANGE } from '../src/lib/session-queue-call.mjs';
@@ -109,12 +108,6 @@ async function here(input) {
       decide(
         consent,
         `session-guard failed (${error.message}) and this command looks like it installs something; it needs the user's consent.`,
-        event,
-      );
-    else if (shell && MODEL_CHANGE.test(command))
-      decide(
-        consent,
-        `session-guard failed (${error.message}) and this command looks like it changes the model preset; it needs the user's consent.`,
         event,
       );
     else if (shell && HERDR_CHANGE.test(command))

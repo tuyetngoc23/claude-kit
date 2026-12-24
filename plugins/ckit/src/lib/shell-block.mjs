@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SettingsError } from './model-presets.mjs';
+import { SettingsError } from './claude-settings.mjs';
 
 export const shellName = (env = process.env) => path.basename(env.SHELL ?? '') || 'unknown';
 

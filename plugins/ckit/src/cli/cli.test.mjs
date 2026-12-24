@@ -201,9 +201,6 @@ describe('ckit', () => {
         '\nsessionQueue true · release pushed · acceptEdits, auto, bypassPermissions, dontAsk and headless runs work two at a time · a call waits 45 min at a time · nobody in the queue\n',
       ),
     );
-    assert.ok(
-      doctor.out.includes(`model preset none (model (unset), advisorModel (unset)) · ${claude}`),
-    );
     assert.match(
       doctor.out,
       /^herdr profile (none \(herdr is not on this machine\)|not applied · 0 of 7 keys in place · .+herdr\.toml)$/m,
@@ -213,6 +210,28 @@ describe('ckit', () => {
     assert.match(map.out, /^branch main/m);
     assert.match(map.out, /references: none/);
     assert.match(ckit('map', 'refs').out, /no reference notes/);
+  });
+
+  test('doctor names an advisor that Claude Code stops consulting, and is silent without one', () => {
+    assert.doesNotMatch(ckit('doctor').out, /advisor|model preset/);
+    const advised = path.join(base, 'claude-advised');
+    const settings = path.join(advised, 'settings.json');
+    fs.mkdirSync(advised);
+    fs.writeFileSync(settings, '{ "model": "haiku", "advisorModel": "opus" }\n');
+    const { code, out } = ckitIn({ CLAUDE_CONFIG_DIR: advised }, 'doctor');
+    assert.equal(code, 0);
+    const line = out.split('\n').find((text) => text.startsWith('advisorModel '));
+    assert.ok(line.startsWith(`advisorModel opus · ${settings} · Claude Code's advisor is `), out);
+    assert.match(
+      line,
+      /off from 2027-01-05 UTC, or from 2027-01-20 .* Choose one model with \/model$/,
+    );
+    // An empty value names no advisor, and a file that is no JSON object says nothing of one.
+    for (const content of ['{ "advisorModel": "" }', '{ "advisorModel": null }', '[]']) {
+      fs.writeFileSync(settings, content);
+      const other = ckitIn({ CLAUDE_CONFIG_DIR: advised }, 'doctor');
+      assert.deepEqual([other.code, /advisorModel /.test(other.out)], [0, false], content);
+    }
   });
 
   test('config init writes the per-project file outside the repository', () => {

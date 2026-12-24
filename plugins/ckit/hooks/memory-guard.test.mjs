@@ -190,6 +190,18 @@ describe('memory-guard hook', () => {
     }
   });
 
+  test('the plugin runs it where a job can be left behind: at each end of a turn and of a session', () => {
+    const { hooks } = JSON.parse(fs.readFileSync(new URL('./hooks.json', import.meta.url), 'utf8'));
+    for (const event of ['Stop', 'Interrupt', 'SessionEnd']) {
+      const wired = hooks[event]
+        .flatMap(({ hooks: list }) => list)
+        .filter(({ args }) => args.some((arg) => arg.endsWith('/hooks/memory-guard.mjs')));
+      assert.equal(wired.length, 1, event);
+      // A job that does not answer the first signal is given three seconds before the second.
+      assert.ok(wired[0].timeout >= 10, event);
+    }
+  });
+
   test('refuses a kill aimed at the port or the runner of a shared server', () => {
     const dir = path.join(state, 'serve');
     fs.mkdirSync(dir, { recursive: true });
@@ -255,6 +267,70 @@ describe('memory-guard hook', () => {
     assert.deepEqual([isAlive(job), isAlive(theirs.runner.pid)], [false, true]);
     theirs.runner.kill('SIGTERM');
     assert.equal(await theirs.exited, 143);
+  });
+
+  // The hook as a process of its own, for what happens while it runs.
+  function startHook(input, extraEnv = {}) {
+    const run = spawn(process.execPath, [hook], {
+      cwd: root,
+      stdio: ['pipe', 'pipe', 'inherit'],
+      env: { ...env, ...extraEnv },
+    });
+    let stdout = '';
+    run.stdout.on('data', (chunk) => (stdout += chunk));
+    run.stdin.end(JSON.stringify(input));
+    return new Promise((resolve) => run.on('exit', (status) => resolve([status, stdout])));
+  }
+
+  test('an interrupt stops what a killed runner left, in silence, and looks again for a runner killed later', async () => {
+    const jobs = [guardedJob(session), guardedJob(session), guardedJob(session)];
+    const [gone, late, kept] = jobs;
+    await Promise.all(jobs.map((job) => job.started));
+    const [first, second] = [gone, late].map((job) => descendants(job.runner.pid)[0]);
+    let turn = null;
+    try {
+      // A runner that is killed outright cannot stop its job, and no Stop hook follows an interrupt.
+      gone.runner.kill('SIGKILL');
+      await gone.exited;
+      assert.equal(isAlive(first), true);
+      const interrupt = { hook_event_name: 'Interrupt', source: 'user', reason: 'stop' };
+      const input = { ...interrupt, session_id: session, cwd: root };
+      turn = startHook(input, { CLAUDE_KIT_GUARD_KILLED_AFTER_MS: '1500' });
+      // The first look is over once that job is gone. Claude Code kills the command it stopped
+      // after it: a runner that was still ending its job then.
+      for (const end = Date.now() + 15_000; isAlive(first) && Date.now() < end;)
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(isAlive(first), false);
+      late.runner.kill('SIGKILL');
+      await late.exited;
+      assert.deepEqual(await turn, [0, '']);
+      assert.deepEqual([isAlive(second), isAlive(kept.runner.pid)], [false, true]);
+    } finally {
+      // The hook removes the note of a job it stops: it has to be over before the folder goes.
+      for (const job of [late, kept]) job.runner.kill('SIGTERM');
+      await Promise.all([late.exited, kept.exited, turn]);
+      for (const job of [first, second]) if (isAlive(job)) process.kill(job, 'SIGKILL');
+    }
+  });
+
+  test('an interrupt with no job of the session at work is over at once', async () => {
+    const theirs = guardedJob(other);
+    await theirs.started;
+    try {
+      const interrupt = { hook_event_name: 'Interrupt', source: 'user', reason: 'stop' };
+      const began = Date.now();
+      // A minute to look again would show: the job of another session is no reason to stay.
+      const turn = runHook(
+        { ...interrupt, session_id: session, cwd: root },
+        { CLAUDE_KIT_GUARD_KILLED_AFTER_MS: '60000' },
+      );
+      assert.deepEqual([turn.status, turn.stdout], [0, '']);
+      assert.ok(Date.now() - began < 30_000);
+      assert.equal(isAlive(theirs.runner.pid), true);
+    } finally {
+      theirs.runner.kill('SIGTERM');
+      await theirs.exited;
+    }
   });
 
   const environment = hasProc() ? 'here the environment of the runner names its session' : false;

@@ -1,7 +1,7 @@
 // ckit timing [session-id] [--last <n>] [--since <date>] [--until <date>] [--config-dir <dir>] [--json]
 //   Where the time of Claude Code sessions went, read from their transcripts.
 import path from 'node:path';
-import { defaultConfigDir } from '../lib/model-presets.mjs';
+import { defaultConfigDir } from '../lib/claude-settings.mjs';
 import { SESSION_ROOT, sessionIdFromEnv } from '../lib/root.mjs';
 import { agentRows, agentRun, analyze, STALLED_MS, summarize } from '../lib/timing.mjs';
 import { agentsOf, headOf, listTranscripts, readEvents } from '../lib/transcript.mjs';

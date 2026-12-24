@@ -257,7 +257,7 @@ describe('session queue: who takes a place', () => {
   test('a line the session guard refuses anyway is not worth a place', async () => {
     const a = await holding();
     const b = await claude(B);
-    const result = await call(b, bash(b, 'ckit model use "$PRESET"'));
+    const result = await call(b, bash(b, 'ckit herdr apply --colors "$MODE"'));
     assert.deepEqual([result.code, result.out], [0, null]);
     assert.deepEqual(pids(), [a.pid]);
   });
@@ -528,6 +528,20 @@ describe('session queue: what the sessions are told', () => {
     assert.equal((await call(a, stop(a, { agent_id: 'agent-1' }))).out, null);
   });
 
+  test('an interrupt ends the turn as well: it is marked, and nothing is said or sent back', async () => {
+    const a = await holding();
+    const b = await claude(B);
+    await call(b, edit(b));
+    for (const session of [a, b]) {
+      assert.equal(ticketOf(session).data.closed, undefined);
+      const before = ticketOf(session).mtimeMs;
+      const interrupt = { hook_event_name: 'Interrupt', source: 'user', reason: 'stop' };
+      assert.equal((await call(session, stop(session, interrupt))).out, null);
+      assert.equal(typeof ticketOf(session).data.closed, 'number');
+      assert.equal(Math.abs(ticketOf(session).mtimeMs - before) < 2, true);
+    }
+  });
+
   test('a waiting session that stops is sent back once for each "not yet"', async () => {
     await holding();
     const b = await claude(B);
@@ -582,7 +596,7 @@ describe('session queue: wiring', () => {
   test('the plugin runs the hook before shell and edit calls and at the end of a turn', () => {
     assert.deepEqual(
       Object.keys(hooks).filter((event) => wired(event).length),
-      ['Stop', 'StopFailure', 'PreToolUse'],
+      ['Stop', 'StopFailure', 'Interrupt', 'PreToolUse'],
     );
     assert.deepEqual(
       wired('PreToolUse').map(({ matcher, onFailure = 'continue' }) => [matcher, onFailure]),
@@ -602,13 +616,14 @@ describe('session queue: wiring', () => {
       assert.equal(entry.async, undefined);
       assert.match(entry.statusMessage, /turn/);
     }
-    const ends = ['Stop', 'StopFailure'].map((event) =>
+    const ends = ['Stop', 'StopFailure', 'Interrupt'].map((event) =>
       wired(event).map(({ timeout, async: background, onFailure }) => [
         timeout,
         background,
         onFailure,
       ]),
     );
-    assert.deepEqual(ends, [[[15, undefined, undefined]], [[5, undefined, undefined]]]);
+    const brief = [[5, undefined, undefined]];
+    assert.deepEqual(ends, [[[15, undefined, undefined]], brief, brief]);
   });
 });

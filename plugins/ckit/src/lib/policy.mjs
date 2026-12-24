@@ -865,8 +865,8 @@ function nodeCommand(args, cmd, state) {
   if (bin) runWords([{ ...script, text: bin }, ...args.slice(i + 1)], cmd, state);
 }
 
-// `ckit guard run …` and `ckit serve ensure …` run something else, and `ckit model use|off`
-// rewrites the user's Claude settings; every other ckit subcommand is left alone here.
+// `ckit guard run …` and `ckit serve ensure …` run something else, and some subcommands change
+// what is the user's, which `consentVerdict` knows; every other one is left alone here.
 function ckitCommand(args, cmd, state) {
   const index = args.findIndex((word) => !word.text.startsWith('-'));
   if (index < 0 || args[index].dynamic) return;

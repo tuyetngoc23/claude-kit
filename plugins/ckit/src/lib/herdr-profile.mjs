@@ -5,10 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SettingsError } from './claude-settings.mjs';
 import { isPlainObject, readJsonOrNull } from './config.mjs';
 import { onPath } from './installs.mjs';
 import { writeJson } from './memory.mjs';
-import { SettingsError } from './model-presets.mjs';
 import { canonical, shortHash, STATE_DIR } from './root.mjs';
 import { TomlError, tomlGet, tomlRemove, tomlSet, tomlValue } from './toml-edit.mjs';
 
@@ -42,7 +42,7 @@ const RULES_CHANGED =
 const RULES_BEHIND =
   "herdr profile (ckit): herdr has downloaded newer rules for Antigravity than the ones ckit's rules file was built from, and that file hides them. Tell the user once: `ckit herdr apply` builds it again from the newer rules (it asks first).";
 
-// The same word reader as `ckit model`: the session guard and the command must agree on a call.
+// One reading of the words for the session guard and the command: both must agree on a call.
 export function herdrCall(words) {
   const call = { words: [], colors: null, help: false, unknown: null, dynamic: false };
   for (let i = 0; i < words.length; i++) {

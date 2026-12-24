@@ -56,6 +56,26 @@ describe('install.sh and settings.json', () => {
     });
   });
 
+  test('the /model row for opusplan is added once; only the text ckit wrote before is replaced', () => {
+    const NOW = 'Use Opus in plan mode, Sonnet otherwise';
+    const OLD = `${NOW} (ckit: add /advisor fable for fable-plan)`;
+    const KEYS = ['', '_NAME', '_DESCRIPTION'].map(
+      (tail) => `ANTHROPIC_CUSTOM_MODEL_OPTION${tail}`,
+    );
+    const row = (run) => KEYS.map((key) => settings(run).env[key]);
+    const having = (value, text) => ({ env: { [KEYS[0]]: value, [KEYS[2]]: text } });
+    assert.deepEqual(row(merge('row')), ['opusplan', 'Opus Plan Mode', NOW]);
+    const renewed = merge('row-old', having('opusplan', OLD));
+    assert.deepEqual(row(renewed), ['opusplan', undefined, NOW]);
+    assert.match(renewed.out, /^changed the text of the Opus Plan Mode row in .*deprecated$/m);
+    assert.equal(merge('row-old').out, `unchanged ${renewed.file}\n`);
+    assert.equal(row(merge('row-own', having('opusplan', 'My row')))[2], 'My row');
+    // A row for another model is the user's, whatever its text says.
+    const other = merge('row-other', having('my-model', OLD));
+    assert.deepEqual(row(other), ['my-model', undefined, OLD]);
+    assert.match(other.out, /^kept .*ANTHROPIC_CUSTOM_MODEL_OPTION is "my-model"/m);
+  });
+
   test('an attribution the user set is kept, with a note when it still asks for a line', () => {
     const text = { attribution: { commit: 'Made with care', pr: '' } };
     const kept = merge('text', text);
