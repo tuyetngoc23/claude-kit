@@ -750,7 +750,7 @@ describe('hook process', () => {
     const commit = {
       hook_event_name: 'PreToolUse',
       tool_name: 'Bash',
-      tool_input: { command: 'git commit -m x' },
+      tool_input: { command: 'git commit -m "fix: x"' },
     };
     const answer = JSON.parse(run(commit, undefined, unset).stdout).hookSpecificOutput;
     assert.match(answer.permissionDecision, /^(ask|deny)$/);
@@ -1246,6 +1246,61 @@ describe('git under working-branches, through the hook', () => {
     const resumed = cleared('flow-work-0003', planHead('flow-plan-0002'));
     send({ hook_event_name: 'SessionStart', source: 'resume', session_id: 'flow-work-0003' });
     assert.equal(shell('git add a.txt', resumed).decision, 'ask');
+  });
+
+  test('a commit is judged by what it says and by what it holds', () => {
+    // Put together at run time: the repository's own check reads this file too.
+    const key = ['AK', 'IA', 'ABCDEFGHIJKLMNOP'].join('');
+    const credit = `Co-Authored-By: Claude <${['noreply', 'anthropic.com'].join('@')}>`;
+    const judged = (command, extra = {}, attended = '1') => {
+      const { stdout } = spawnSync(process.execPath, [hook], {
+        input: JSON.stringify({
+          session_id: sessionId,
+          cwd: flow,
+          permission_mode: 'default',
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command },
+          ...extra,
+        }),
+        env: { ...env, CLAUDE_CODE_SESSION_ATTENDED: attended },
+        encoding: 'utf8',
+      });
+      const answer = stdout ? JSON.parse(stdout).hookSpecificOutput : null;
+      return [answer?.permissionDecision ?? null, answer?.permissionDecisionReason ?? ''];
+    };
+    const start = send({ hook_event_name: 'SessionStart', source: 'startup' }).stdout;
+    assert.match(start, /\n- A commit message is `type\(scope\): subject` \(feat, fix, chore, /);
+    assert.match(start, /\n- Before a commit or a push, read the change for what must not leave/);
+    assert.match(start, /\n- Protected branches here: [^\n]*\.\n$/);
+    quiet(say('commit this please'));
+    const fine = 'git commit -m "fix: a"';
+    assert.deepEqual(judged(fine), [null, '']);
+    const [formed, why] = judged('git commit -m "update a"');
+    assert.equal(formed, 'deny');
+    assert.match(why, /^The subject "update a" does not have the form commit messages take here/);
+    const [credited, line] = judged(`git commit -m "fix: a" -m "${credit}"`);
+    assert.equal(credited, 'deny');
+    assert.match(line, /^The message credits an AI agent \("Co-Authored-By: Claude </);
+    fs.writeFileSync(path.join(flow, 'key.txt'), `id = "${key}"\n`);
+    git('add', 'key.txt');
+    try {
+      const [asked, list] = judged(fine);
+      assert.equal(asked, 'ask');
+      assert.match(list, /\n {2}key\.txt:1 {2}AWS access key\n/);
+      assert.doesNotMatch(list, new RegExp(key));
+      const [silent, mode] = judged(fine, { permission_mode: 'dontAsk' });
+      assert.equal(silent, 'deny');
+      assert.match(mode, /key\.txt:1[\s\S]*The current permission mode \(dontAsk\) cannot ask/);
+      const [headless, nobody] = judged(fine, {}, '0');
+      assert.equal(headless, 'deny');
+      assert.match(nobody, /key\.txt:1[\s\S]*this session runs without one \(headless\)/);
+    } finally {
+      git('rm', '-q', '--cached', 'key.txt');
+      fs.rmSync(path.join(flow, 'key.txt'));
+    }
+    assert.deepEqual(judged(fine), [null, '']);
+    quiet(send({ hook_event_name: 'Stop' }));
   });
 
   test('outside a repository a git write is left alone, an unknown git command is not', () => {

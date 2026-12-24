@@ -184,7 +184,7 @@ describe('a line that works here', () => {
 
   test('ckit commands that only report', () => {
     const reports = ['', '--help', '--version', 'queue', 'queue release fix-a', 'guard status'];
-    for (const line of [...reports, 'verify --help', 'verify --files a.ts -h'])
+    for (const line of [...reports, 'verify --help', 'verify --files a.ts -h', 'leaks --staged'])
       assert.equal(ckitReports(line.split(' ').filter(Boolean)), true, line);
     const works = ['verify', 'guard run -- npm test --help', 'guard release --help', 'stage'];
     for (const line of [...works, 'installs add x --help', 'verify -- -h'])

@@ -35,7 +35,8 @@ plain_claude_dir() {
 node_major="$(node -p 'process.versions.node.split(".")[0]')"
 if [[ "$node_major" -lt 20 ]]; then echo "node >= 20 required (found $(node -v))" >&2; exit 1; fi
 command -v claude >/dev/null || { echo "claude CLI not found on PATH" >&2; exit 1; }
-echo "claude $(claude --version)"
+CLAUDE_VERSION="$(claude --version)"
+echo "claude $CLAUDE_VERSION"
 
 # Adds what ckit needs to a JSON file the user owns and keeps everything else in it. A file that
 # is not a JSON object is left alone: writing it back would drop what the user had there.
@@ -43,7 +44,8 @@ merge_json() {
   node - "$@" <<'JS'
 const fs = require('node:fs');
 const path = require('node:path');
-const [kind, file, skills] = process.argv.slice(2);
+// `extra`: the version of Claude Code for the settings, the skills folder for the skills list.
+const [kind, file, extra] = process.argv.slice(2);
 const stop = (reason) => {
   console.error(`install.sh: ${file}: ${reason}; left as it is. Fix it and run install.sh again.`);
   process.exit(1);
@@ -90,9 +92,26 @@ if (kind === 'settings') {
       `kept ${file}: env.ANTHROPIC_CUSTOM_MODEL_OPTION is "${env.ANTHROPIC_CUSTOM_MODEL_OPTION}", so /model shows that row instead of Opus Plan Mode`,
     );
   }
+  // ckit refuses a commit that credits an AI agent, so Claude Code is told to ask for no such
+  // line. What the user set stays. An older Claude Code does not know `sessionUrl` (2.1.183).
+  const [major = 0, minor = 0, patch = 0] = String(extra ?? '')
+    .split('.')
+    .map((part) => Number.parseInt(part, 10) || 0);
+  const sessionUrl = major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 183)));
+  const set = data.attribution;
+  if (set === undefined) {
+    data.attribution = { commit: '', pr: '', ...(sessionUrl ? { sessionUrl: false } : {}) };
+    console.log(
+      `set "attribution" in ${file}: Claude Code no longer asks Claude to credit itself in commits and pull requests`,
+    );
+  } else if (set !== false && !(isObject(set) && set.commit === '' && set.pr === '')) {
+    console.log(
+      `kept ${file}: "attribution" is set, so Claude Code still asks Claude for a line that credits it; ckit refuses a commit with such a line unless the repository allows it (policy.agentAttribution)`,
+    );
+  }
 } else {
   const entries = list(data, 'entries');
-  if (!entries.some((entry) => entry?.path === skills)) entries.push({ path: skills });
+  if (!entries.some((entry) => entry?.path === extra)) entries.push({ path: extra });
 }
 if (text.trim() && JSON.stringify(data) === before) {
   console.log(`unchanged ${file}`);
@@ -129,7 +148,7 @@ for dir in "${CONFIG_DIRS[@]}"; do
   # Install keeps a copy that is already there. Update fetches the newer one from GitHub; for a
   # checkout, which Claude Code reads in place, it only records the version the checkout has now.
   claude plugin update ckit@ckit --scope user || FAILED=1
-  merge_json settings "$dir/settings.json" || FAILED=1
+  merge_json settings "$dir/settings.json" "$CLAUDE_VERSION" || FAILED=1
   claude plugin list | grep -i ckit || true
 done
 

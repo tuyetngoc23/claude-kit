@@ -394,22 +394,25 @@ async function sessionStart(sessionId, source) {
   emit({ systemMessage: notice, hookSpecificOutput });
 }
 
-// What Claude is told about git under "working-branches", ending with the names protected here.
-// The names are an extra: when they cannot be read, the rules are stated without them.
+// What Claude is told about git under "working-branches", ending with what holds for commits in
+// this repository and the names protected here. Both are extras: unread, the rules stand alone.
 async function gitNotice() {
   const text = readPolicyText(fileURLToPath(new URL('./git-policy.md', import.meta.url)));
   let names = '';
+  let commits = [];
   try {
     const { describeProtected } = await import('../src/lib/git-branches.mjs');
-    const { protectedInForce } = await import('../src/lib/git-gate.mjs');
+    const { commitRulesInForce, protectedInForce } = await import('../src/lib/git-gate.mjs');
     const found = protectedInForce(ROOT);
     names = found.repository
       ? `- Protected branches here: ${describeProtected(found.patterns)}.`
       : `- This directory is not a git repository: the rules are those of the repository a command writes to. Protected in each unless its config says otherwise: ${describeProtected(found.patterns)}.`;
+    const { commitNotice } = await import('../src/lib/git-rules-commit.mjs');
+    commits = commitNotice(commitRulesInForce(ROOT));
   } catch {
-    names = '';
+    commits = [];
   }
-  return [text, names].filter(Boolean);
+  return [text, ...commits, names].filter(Boolean);
 }
 
 // Puts `ckit` on the Bash tool's PATH and tells it the root, so Bash and hooks agree on the

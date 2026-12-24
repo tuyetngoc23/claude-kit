@@ -2,9 +2,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { attributionState, describeAttribution } from '../lib/attribution.mjs';
 import { configLayers, gitMode, loadConfig } from '../lib/config.mjs';
 import { describeProtected } from '../lib/git-branches.mjs';
-import { protectedInForce, remotesWithoutDefault } from '../lib/git-gate.mjs';
+import { commitRulesInForce, protectedInForce, remotesWithoutDefault } from '../lib/git-gate.mjs';
+import { commitStatus } from '../lib/git-rules-commit.mjs';
 import { describeStatus as describeProfile, profileStatus } from '../lib/herdr-profile.mjs';
 import { swapCredit } from '../lib/grant.mjs';
 import { onPath } from '../lib/installs.mjs';
@@ -58,7 +60,8 @@ export function run() {
   lines.push(
     `policy.git ${gitLabel(base.policy.git)} · policy.installs ${base.policy.installs} · memoryGuard ${String(base.memoryGuard.enabled)} (systemd ${isAvailable() ? 'available' : 'unavailable'}) · langPolicy ${String(base.langPolicy.enabled)}`,
   );
-  if (gitMode(base.policy.git) === 'working-branches') lines.push(...protectedLines());
+  if (gitMode(base.policy.git) === 'working-branches')
+    lines.push(...protectedLines(), ...commitLines());
   lines.push(memoryLine(base));
   lines.push(speedLine(base.speedPolicy));
   lines.push(queueLine(base.sessionQueue));
@@ -124,6 +127,16 @@ function protectedLines() {
     return [`protected branches ${describeProtected(found.patterns)}${scope}`, ...hints];
   } catch (error) {
     return [`protected branches unknown (${error.message})`];
+  }
+}
+
+// What a commit of Claude has to keep to here, and whether Claude Code still asks for its line.
+function commitLines() {
+  try {
+    const rules = commitStatus(commitRulesInForce(ROOT));
+    return [...rules, `  ${describeAttribution(attributionState(defaultConfigDir()))}`];
+  } catch (error) {
+    return [`commit rules unknown (${error.message})`];
   }
 }
 

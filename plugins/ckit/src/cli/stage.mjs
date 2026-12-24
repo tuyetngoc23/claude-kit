@@ -117,6 +117,10 @@ async function check(argv, sessionId, staged = null) {
   }
   const sections = await checkStaged(state);
   if (!sections.length) console.log('[skip] staged: nothing is staged');
+  // What the commit will ask the user about is said here, while it is still easy to take out.
+  const { stagedLeaks } = await import('../lib/leak-scan.mjs');
+  const leaks = stagedLeaks(ROOT);
+  if (leaks) sections.push(leaks);
   for (const { name, status, detail, items } of sections) {
     console.log(`[${status}] ${name}${detail ? `: ${detail}` : ''}`);
     for (const item of items.slice(0, MAX_ITEMS)) console.log(`  ${item}`);

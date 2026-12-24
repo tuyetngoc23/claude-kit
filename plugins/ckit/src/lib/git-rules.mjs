@@ -26,6 +26,7 @@ import {
   unreadable,
   unseenPaths,
 } from './git-rules-base.mjs';
+import { carried, commitChecks, messageChecks } from './git-rules-commit.mjs';
 import { fetch, isUpstream, pull, push } from './git-rules-remote.mjs';
 
 const HELP = new Set(['-h', '--help']);
@@ -100,7 +101,9 @@ function commit(p, ctx) {
       protected: branch,
     });
   const words = [...p.positionals, ...p.paths];
-  const found = [unseenPaths(p, words)];
+  // What the commit says, whose address it shows and what its change holds.
+  const extra = commitChecks(p, ctx, busy);
+  const found = [unseenPaths(p, words), extra.deny];
   if (!branch) found.push(ask(DETACHED));
   if (has(p, 'amend') && !busy.rebase && facts.pushed('HEAD'))
     found.push(
@@ -123,7 +126,7 @@ function commit(p, ctx) {
       found.push(partly(ctx, 'git commit', staged, [], { index: true }));
     }
   }
-  return strictest([...found, run()]);
+  return carried(strictest([...found, run()]), extra.ask);
 }
 
 function merge(p, ctx) {
@@ -150,8 +153,8 @@ function merge(p, ctx) {
     );
   }
   if (has(p, 'continue')) return run();
-  if (!branch) return ask(DETACHED);
-  const found = [];
+  const found = [messageChecks(p, ctx)];
+  if (!branch) found.push(ask(DETACHED));
   if (!has(p, 'no-autostash') && (has(p, 'autostash') || isTrue(setting(facts, 'merge.autostash'))))
     found.push(ask(`git merge with autostash sets uncommitted changes aside, ${SHARED}.`));
   if (has(p, 'no-verify'))
@@ -454,7 +457,8 @@ function tag(p, ctx) {
     return deny(`git tag would create a tag with the name of protected branch "${name}".`, {
       protected: name,
     });
-  return has(p, 'force') ? ask('git tag --force moves a tag that exists already.') : run();
+  const moved = has(p, 'force') ? ask('git tag --force moves a tag that exists already.') : null;
+  return strictest([messageChecks(p, ctx), moved, run()]);
 }
 
 const STASH_ASKED = {

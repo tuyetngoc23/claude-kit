@@ -321,7 +321,7 @@ describe('side by side: two sessions in one directory', () => {
     const { b } = await pair();
     const lines = [
       'git status --short',
-      'git add src/b.ts && git commit -m x -- src/b.ts && git push',
+      'git add src/b.ts && git commit -m "fix: x" -- src/b.ts && git push',
       'git restore --staged -- src/b.ts',
       'ckit queue',
     ];
@@ -772,7 +772,7 @@ describe('side by side: commands at the same time, and commands the user is aske
     }
   };
   // A commit nobody asked for is a question for the user; the script behind it may write anything.
-  const ASKED = 'git commit -q -m wip && sed -i s/x/y/ src/a.ts';
+  const ASKED = 'git commit -q -m "chore: wip" && sed -i s/x/y/ src/a.ts';
 
   test('a file both commands may have changed is recorded for both, and ckit stage leaves it out', async () => {
     const { a, b } = await pair();
@@ -822,7 +822,7 @@ describe('side by side: commands at the same time, and commands the user is aske
   test('a session without a place that is asked has its command watched as well', async () => {
     await pair();
     const c = await claude(C);
-    const command = 'git commit -q -m wip && python3 tools/gen.py';
+    const command = 'git commit -q -m "chore: wip" && python3 tools/gen.py';
     assert.ok(asks(await call(c, bash(c, command, { tool_use_id: 'toolu_ask_c' }))));
     assert.equal(ticketOf(c), undefined);
     fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'export {};\n');

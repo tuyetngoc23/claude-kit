@@ -110,6 +110,21 @@ describe('ckit', () => {
       /^protected branches main, master, develop, dev, staging, production, release\/\*, deploy\/\*$/m,
     );
     assert.doesNotMatch(here.out, /has no default branch on record/);
+    // What a commit of Claude has to keep to, and Claude Code's own setting beside it.
+    assert.match(
+      here.out,
+      /^commit rules · message `type\(scope\): subject` with the type one of feat, fix, .* · agent lines refused · leaks ask · public hosts github\.com$/m,
+    );
+    const settings = path.join(claude, 'settings.json');
+    assert.ok(here.out.includes(`\n  attribution not set: `), here.out);
+    assert.ok(here.out.includes(`install.sh turns it off · ${settings}\n`), here.out);
+    fs.writeFileSync(settings, JSON.stringify({ attribution: { commit: '', pr: '' } }));
+    try {
+      const off = ckitIn(working, 'doctor').out;
+      assert.ok(off.includes(`\n  attribution off: Claude Code asks for no line`), off);
+    } finally {
+      fs.rmSync(settings);
+    }
     const other = path.join(base, 'other');
     spawnSync('git', ['init', '-q', '-b', 'trunk', other]);
     spawnSync('git', ['-C', other, 'remote', 'add', 'upstream', repo]);
@@ -121,6 +136,7 @@ describe('ckit', () => {
     const typo = ckitIn({ CLAUDE_KIT_GIT_POLICY: 'working' }, 'doctor');
     assert.match(typo.out, /^policy\.git readonly \("working" is not a mode\) · /m);
     assert.doesNotMatch(typo.out, /^protected branches/m);
+    assert.doesNotMatch(typo.out, /^commit rules/m);
   });
 
   test('policy judges commands like the hook', () => {

@@ -143,8 +143,8 @@ describe('protected branches', () => {
   });
 
   test('a commit on a protected branch is refused, on a working branch it runs', () => {
-    assert.equal(judge('git commit -m x', { cwds: [trunk] }).decision, 'deny');
-    assert.equal(judge('git commit -m x', { cwds: [app] }).decision, 'allow');
+    assert.equal(judge('git commit -m "fix: x"', { cwds: [trunk] }).decision, 'deny');
+    assert.equal(judge('git commit -m "fix: x"', { cwds: [app] }).decision, 'allow');
   });
 });
 
@@ -156,7 +156,7 @@ describe('who runs the command and how', () => {
   });
 
   test('an uncertain repository is refused', () => {
-    const verdict = judge('git commit -m x', { unsure: 'option --git-dir' });
+    const verdict = judge('git commit -m "fix: x"', { unsure: 'option --git-dir' });
     assert.equal(verdict.decision, 'deny');
     assert.match(verdict.reason, /which repository.*option --git-dir/);
   });
@@ -173,7 +173,7 @@ describe('who runs the command and how', () => {
       'PATH',
       'git_dir',
     ]) {
-      const verdict = judge('git commit -m x', {
+      const verdict = judge('git commit -m "fix: x"', {
         env: [{ name, value: '/tmp/x', dynamic: false }],
       });
       assert.equal(verdict.decision, 'deny', name);
@@ -192,7 +192,7 @@ describe('who runs the command and how', () => {
       { name: 'GIT_COMMITTER_NAME', value: 'Someone', dynamic: false },
       { name: 'GIT_TRACE', value: '1', dynamic: false },
     ];
-    assert.equal(judge('git commit -m x', { env: fine }).decision, 'allow');
+    assert.equal(judge('git commit -m "fix: x"', { env: fine }).decision, 'allow');
   });
 
   test('an allowed variable with another value is refused', () => {
@@ -202,7 +202,7 @@ describe('who runs the command and how', () => {
       { name: 'GIT_PAGER', value: 'sh -c id', dynamic: false },
       { name: 'GIT_TRACE', value: '/tmp/trace.log', dynamic: false },
     ])
-      assert.equal(judge('git commit -m x', { env: [entry] }).decision, 'deny', entry.value);
+      assert.equal(judge('git commit -m "fix: x"', { env: [entry] }).decision, 'deny', entry.value);
   });
 
   test('a directory ckit lost track of is refused unless -C names an absolute one', () => {
@@ -213,7 +213,7 @@ describe('who runs the command and how', () => {
     assert.equal(judge('git add .', { ...lost, dirs: ['web'] }).decision, 'deny');
     assert.equal(judge('git add .', { ...lost, dirs: [app] }).decision, 'allow');
     assert.equal(
-      judge('git commit -m x', { ...lost, cwds: [app], dirs: [trunk] }).decision,
+      judge('git commit -m "fix: x"', { ...lost, cwds: [app], dirs: [trunk] }).decision,
       'deny',
     );
   });
@@ -234,7 +234,7 @@ describe('several git commands on one line', () => {
   test('a write after a branch switch is refused, the switch itself is not', () => {
     const line = gate();
     assert.equal(line(call('git switch -c feat/next')).decision, 'allow');
-    const verdict = line(call('git commit -m x'));
+    const verdict = line(call('git commit -m "fix: x"'));
     assert.equal(verdict.decision, 'deny');
     assert.match(verdict.reason, /switches or creates a branch.*command of its own/);
   });
@@ -256,7 +256,7 @@ describe('several git commands on one line', () => {
 
   test('add, commit and push on one line are each judged by the state before the line', () => {
     const line = gate();
-    for (const step of ['git add src/a.ts', 'git commit -m x', 'git push -u origin HEAD'])
+    for (const step of ['git add src/a.ts', 'git commit -m "fix: x"', 'git push -u origin HEAD'])
       assert.equal(line(call(step)).decision, 'allow', step);
   });
 });
@@ -264,11 +264,11 @@ describe('several git commands on one line', () => {
 describe('where the command runs', () => {
   test('-C values add up from the directory of the command', () => {
     assert.equal(
-      judge('git commit -m x', { cwds: [base], dirs: ['app', 'src'] }).decision,
+      judge('git commit -m "fix: x"', { cwds: [base], dirs: ['app', 'src'] }).decision,
       'allow',
     );
     assert.equal(
-      judge('git commit -m x', { cwds: [app], dirs: ['web', '../../trunk'] }).decision,
+      judge('git commit -m "fix: x"', { cwds: [app], dirs: ['web', '../../trunk'] }).decision,
       'deny',
     );
   });
@@ -293,10 +293,10 @@ describe('where the command runs', () => {
   });
 
   test('every directory the line may run in is judged, and the refusal names its own', () => {
-    const verdict = judge('git commit -m x', { cwds: [app, trunk] });
+    const verdict = judge('git commit -m "fix: x"', { cwds: [app, trunk] });
     assert.equal(verdict.decision, 'deny');
     assert.ok(verdict.reason.startsWith(`In ${trunk}: `), verdict.reason);
-    assert.equal(judge('git commit -m x', { cwds: [app, plain] }).decision, 'allow');
+    assert.equal(judge('git commit -m "fix: x"', { cwds: [app, plain] }).decision, 'allow');
   });
 
   test('more directories than ckit will look at is refused', () => {
@@ -310,7 +310,10 @@ describe('where the command runs', () => {
     assert.equal(verdict.decision, 'deny');
     assert.match(verdict.reason, new RegExp(`read-only for Claude in ${trunk}`));
     const open = (top) => (top === trunk ? { policy: { git: 'allow' } } : WORKING);
-    assert.equal(judge('git commit -m x', { cwds: [trunk] }, { config: open }).decision, 'allow');
+    assert.equal(
+      judge('git commit -m "fix: x"', { cwds: [trunk] }, { config: open }).decision,
+      'allow',
+    );
     const typo = () => ({ policy: { git: 'working-branch' } });
     assert.equal(judge('git add .', {}, { config: typo }).decision, 'deny');
   });
@@ -440,10 +443,10 @@ describe('files that two sessions changed', () => {
       );
       assert.equal(judge('git add web/b.ts', {}, options).decision, 'allow');
       git(app, 'add', 'src/a.ts');
-      assert.equal(judge('git commit -m x', {}, options).decision, 'ask');
+      assert.equal(judge('git commit -m "fix: x"', {}, options).decision, 'ask');
       const mine = { ...options, shares: mixed(true) };
-      assert.equal(judge('git commit -m x', {}, mine).decision, 'allow');
-      assert.equal(judge('git commit -m x -- src/a.ts', {}, mine).decision, 'ask');
+      assert.equal(judge('git commit -m "fix: x"', {}, mine).decision, 'allow');
+      assert.equal(judge('git commit -m "fix: x" -- src/a.ts', {}, mine).decision, 'ask');
       // Without a session there is nobody whose part it could be.
       assert.equal(judge('git add src/a.ts', {}, { shares: mixed(false) }).decision, 'allow');
     } finally {
@@ -473,13 +476,17 @@ describe('files that two sessions changed', () => {
     write(app, 'src/a.ts', 'export const a = 9;\n');
     git(app, 'add', 'web/b.ts', 'src/a.ts');
     try {
-      const verdict = judge('git commit -m x', {}, { sessionId: 'session-one', shares });
+      const verdict = judge('git commit -m "fix: x"', {}, { sessionId: 'session-one', shares });
       assert.equal(verdict.decision, 'ask');
       assert.match(
         verdict.reason,
         /^git commit would take in what session bbbbbbbb staged with `ckit stage` and has not committed yet: web\/b\.ts\. Let that session commit first, then run `ckit stage` again\.$/,
       );
-      const named = judge('git commit -m x -- src/a.ts', {}, { sessionId: 'session-one', shares });
+      const named = judge(
+        'git commit -m "fix: x" -- src/a.ts',
+        {},
+        { sessionId: 'session-one', shares },
+      );
       assert.equal(named.decision, 'allow');
     } finally {
       git(app, 'reset', '-q', '--hard');
@@ -543,9 +550,9 @@ describe('a whole command line, read by the shell policy', () => {
       'git pull --rebase',
       'git fetch origin main:main',
       'git -C web -C ../src add .',
-      'cd web && git add . && git commit -m x',
+      'cd web && git add . && git commit -m "fix: x"',
       'GIT_EDITOR=true git merge --continue',
-      'GIT_AUTHOR_DATE="$(date -R)" git commit -m x',
+      'GIT_AUTHOR_DATE="$(date -R)" git commit -m "fix: x"',
       'g add src/a.ts',
     ];
     assert.deepEqual(decisions(rows), all(rows, null));
@@ -567,44 +574,44 @@ describe('a whole command line, read by the shell policy', () => {
       'g push origin HEAD:refs/heads/main',
       'git branch -f main HEAD',
       'git switch -c release/1.0',
-      'cd ../trunk && git commit -m x',
-      'git -C ../trunk commit -m x',
+      'cd ../trunk && git commit -m "fix: x"',
+      'git -C ../trunk commit -m "fix: x"',
       'git -C ../trunk merge feat/login',
     ];
     assert.deepEqual(decisions(rows), all(rows, 'deny'));
   });
 
   test('a line that may run git in two directories is judged in both', () => {
-    const verdict = line('(cd ../trunk && git status); git commit -m x');
+    const verdict = line('(cd ../trunk && git status); git commit -m "fix: x"');
     assert.equal(verdict.decision, 'deny');
     assert.ok(verdict.reason.startsWith(`In ${trunk}: `), verdict.reason);
-    assert.equal(line('cd ../app && git commit -m x', { cwd: trunk }).decision, null);
-    assert.equal(line('cd ../app; git commit -m x', { cwd: trunk }).decision, 'deny');
-    assert.equal(line('cd ../app\ngit commit -m x', { cwd: trunk }).decision, 'deny');
+    assert.equal(line('cd ../app && git commit -m "fix: x"', { cwd: trunk }).decision, null);
+    assert.equal(line('cd ../app; git commit -m "fix: x"', { cwd: trunk }).decision, 'deny');
+    assert.equal(line('cd ../app\ngit commit -m "fix: x"', { cwd: trunk }).decision, 'deny');
   });
 
   test('what hides the repository, the settings or the arguments is refused', () => {
     const rows = [
-      'GIT_DIR=../trunk/.git git commit -m x',
+      'GIT_DIR=../trunk/.git git commit -m "fix: x"',
       'export GIT_WORK_TREE=/tmp/elsewhere; git add .',
-      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp git commit -m x',
-      'HOME=/tmp/home git commit -m x',
-      'git -C "$REPO" commit -m x',
-      'git --git-dir=../trunk/.git commit -m x',
-      'cd "$REPO" && git commit -m x',
+      'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp git commit -m "fix: x"',
+      'HOME=/tmp/home git commit -m "fix: x"',
+      'git -C "$REPO" commit -m "fix: x"',
+      'git --git-dir=../trunk/.git commit -m "fix: x"',
+      'cd "$REPO" && git commit -m "fix: x"',
       'sudo git add .',
       'printf "origin main" | xargs git push',
       'git push origin "$BRANCH"',
       'git push origin {main,feat/login}',
-      'git commit --am -m x',
+      'git commit --am -m "fix: x"',
     ];
     assert.deepEqual(decisions(rows), all(rows, 'deny'));
   });
 
   test('a git write after a step that moves the branch is refused', () => {
     const rows = [
-      'git switch main; git commit -m x',
-      'git switch -c feat/next && git add . && git commit -m x',
+      'git switch main; git commit -m "fix: x"',
+      'git switch -c feat/next && git add . && git commit -m "fix: x"',
       'git checkout -b feat/next && git push -u origin HEAD',
       'git branch -u origin/main && git push',
       'git push -u origin HEAD && git push',
@@ -628,9 +635,9 @@ describe('a whole command line, read by the shell policy', () => {
 
   test('a session that starts above its repositories gets the rules of each', () => {
     const above = { cwd: base, root: base };
-    assert.equal(line('cd app && git commit -m x', above).decision, null);
-    assert.equal(line('git -C app commit -m x', above).decision, null);
-    assert.equal(line('git -C trunk commit -m x', above).decision, 'deny');
+    assert.equal(line('cd app && git commit -m "fix: x"', above).decision, null);
+    assert.equal(line('git -C app commit -m "fix: x"', above).decision, null);
+    assert.equal(line('git -C trunk commit -m "fix: x"', above).decision, 'deny');
     assert.equal(line('git add .', above).decision, null);
     assert.equal(line('git init', { ...above, request: SILENT }).decision, 'ask');
   });
@@ -647,9 +654,9 @@ describe('a whole command line, read by the shell policy', () => {
     writeJson(projectConfigFile(trunk), { policy: { git: 'allow' } });
     const real = { config: undefined };
     try {
-      assert.equal(line('git commit -m x', real).decision, null);
+      assert.equal(line('git commit -m "fix: x"', real).decision, null);
       assert.match(line('git push origin HEAD:hotfix/1', real).reason, /hotfix\/\*/);
-      assert.equal(line('git -C ../trunk commit -m x', real).decision, null);
+      assert.equal(line('git -C ../trunk commit -m "fix: x"', real).decision, null);
       writeJson(projectConfigFile(trunk), { policy: { git: 'readonly' } });
       assert.match(line('git -C ../trunk add .', real).reason, /read-only for Claude in/);
     } finally {
