@@ -160,6 +160,7 @@
         "floorMB": { "type": ["integer", "null"] },
         "budgets": {
           "type": "object",
+          "description": "Reserve and cap per label, in MB. A cap set here is a hard limit: the guard never raises it, and a job that the kernel killed at it is not run again. Without one the guard chooses the cap: the default of the label or, once the command was measured, 512 MB above what it is granted at its start.",
           "additionalProperties": {
             "type": "object",
             "properties": { "reserve": { "type": "integer" }, "cap": { "type": "integer" } }
@@ -182,7 +183,7 @@
           "minimum": 0,
           "maximum": 3,
           "default": 1,
-          "description": "How often a type-check, test run or build that was stopped for lack of memory waits and runs again by itself, within its --wait. 0: it ends with exit code 75 at once."
+          "description": "How often a type-check, test run or build waits and runs again by itself, within its --wait: after it was stopped for lack of memory, and once, with a higher cap, after the kernel killed it at a cap the guard chose. 0: it ends at once, with exit code 75 or, after a kill at its cap, 137."
         },
         "hopelessWaitSeconds": {
           "type": "integer",

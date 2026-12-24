@@ -1,19 +1,16 @@
 {
   "PreToolUse": [
     {
-      "matcher": "ask_question",
-      "hooks": [{ "type": "command", "command": "sh {script} question", "timeout": 5 }]
-    },
-    {
-      "matcher": "ask_permission",
-      "hooks": [{ "type": "command", "command": "sh {script} permission", "timeout": 5 }]
+      "matcher": ".*",
+      "hooks": [{ "type": "command", "command": "sh {script} pre", "timeout": 5 }]
     }
   ],
   "PostToolUse": [
     {
-      "matcher": "ask_question|ask_permission",
-      "hooks": [{ "type": "command", "command": "sh {script} answered", "timeout": 5 }]
+      "matcher": ".*",
+      "hooks": [{ "type": "command", "command": "sh {script} post", "timeout": 5 }]
     }
   ],
+  "PreInvocation": [{ "type": "command", "command": "sh {script} turn", "timeout": 5 }],
   "Stop": [{ "type": "command", "command": "sh {script} stop", "timeout": 5 }]
 }

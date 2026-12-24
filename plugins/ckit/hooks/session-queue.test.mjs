@@ -49,6 +49,7 @@ fs.mkdirSync(vars.CLAUDE_KIT_CONFIG_DIR, { recursive: true });
 const pinned = JSON.stringify({ sessionQueue: { sideBySide: 1 } });
 fs.writeFileSync(path.join(vars.CLAUDE_KIT_CONFIG_DIR, 'config.json'), pinned);
 const queue = await import('../src/lib/session-queue.mjs');
+const { QUEUE_DIR } = await import('../src/lib/root.mjs');
 const { recordChanges } = await import('../src/lib/manifest.mjs');
 const { readRequest } = await import('../src/lib/git-request.mjs');
 const { queued, toolResult, typed, writeTranscript } =
@@ -61,15 +62,25 @@ const bin = fileURLToPath(new URL('../bin/ckit', import.meta.url));
 const SLEEP = "process.stdin.on('end', () => process.exit(0)).resume();";
 const PIPED = ['pipe', 'ignore', 'ignore'];
 const children = [];
-// The stand-ins of one test end before the next one starts: a test run may have few processes.
-const endChildren = () => children.splice(0).forEach((child) => child.kill());
-after(() => {
-  endChildren();
+// A hook that a test left waiting keeps writing into the queue, and a `rmSync` of the queue
+// beside it fails with ENOTEMPTY: every hook is known here until it has ended.
+const hooks = new Map();
+// The stand-ins and hooks of one test are over before the next one starts: a test run may have
+// few processes, and the next test empties the folder they write to.
+const endChildren = async () => {
+  children.splice(0).forEach((child) => child.kill());
+  const left = [...hooks];
+  for (const [child] of left) child.kill('SIGKILL');
+  await Promise.all(left.map(([, done]) => done.catch(() => null)));
+};
+after(async () => {
+  await endChildren();
   fs.rmSync(base, { recursive: true, force: true });
 });
-beforeEach(() => {
-  endChildren();
-  fs.rmSync(queue.TICKETS_DIR, { recursive: true, force: true });
+// The whole queue folder goes, not the tickets alone: a hook that was ended may leave its gate.
+beforeEach(async () => {
+  await endChildren();
+  fs.rmSync(QUEUE_DIR, { recursive: true, force: true });
   git('checkout', '-q', '--', '.');
 });
 
@@ -137,9 +148,11 @@ const start = (session, input, { env, script = hook } = {}) => {
     child.on('error', reject);
     child.on('close', (code, signal) => {
       over = true;
+      hooks.delete(child);
       resolve({ code, signal, out: parse(out), err, ms: Date.now() - at });
     });
   });
+  hooks.set(child, done);
   child.stdin.end(JSON.stringify(input));
   return { child, done, running: () => !over };
 };

@@ -16,6 +16,7 @@ import {
   machineCritical,
   needFor,
   nextGrant,
+  raisedCap,
   roomToGrow,
   roomy,
   shedVictim,
@@ -69,7 +70,11 @@ describe('what a job is granted at its start', () => {
 
   test('the cap follows what a job really held and stays below the machine', () => {
     assert.deepEqual(budget('build'), { label: 'build', capMB: 4096, needMB: 3072 });
-    assert.equal(budget('build', {}, [3900]).capMB, 4412);
+    // One step above the grant: a run that goes a little higher than the measured ones is not
+    // killed at its cap, and the grant is not squeezed against it.
+    assert.equal(budget('build', {}, [3900]).capMB, 5125);
+    assert.deepEqual(budget('build', {}, [4997]), { label: 'build', capMB: 6387, needMB: 5875 });
+    assert.deepEqual(budget('tests', {}, [894]), { label: 'tests', capMB: 3584, needMB: 1157 });
     assert.equal(budget('build', { cap: 4500 }, [3900]).capMB, 4500);
     // What an older version measured keeps the cap where it was and never raises what is asked.
     assert.deepEqual(budget('build', { legacyPeakMB: 4500 }), {
@@ -80,6 +85,25 @@ describe('what a job is granted at its start', () => {
     assert.equal(budget('build', { cap: 99999999 }, [], 15720).capMB, 13672);
     assert.equal(budget('build', { cap: 99999999, floorMB: 0 }, [], 15720).capMB, 15720);
     assert.equal(budget('unheard-of').needMB, 1024);
+  });
+
+  test('after a kill at a cap the guard chose, the next cap is half as high again', () => {
+    assert.equal(raisedCap(4096), 6144);
+    // The job is known to take as much as the old cap, so its next run starts with that much.
+    assert.deepEqual(budget('build', { killedAtMB: 4096 }), {
+      label: 'build',
+      capMB: 6144,
+      needMB: 4096,
+    });
+    assert.deepEqual(budget('build', { killedAtMB: 6387 }, [4997]), {
+      label: 'build',
+      capMB: 9581,
+      needMB: 6387,
+    });
+    // A cap that somebody set stays where it is, and so does one the machine has no room above.
+    assert.equal(budget('build', { cap: 4500, killedAtMB: 4096 }).capMB, 4500);
+    assert.equal(budget('build', { killedAtMB: 4096 }, [], 6144).capMB, 4096);
+    assert.equal(budget('build', { killedAtMB: 4096 }, [], 15720).capMB, 6144);
   });
 
   test('a job is known by its program and what it is asked to do', () => {

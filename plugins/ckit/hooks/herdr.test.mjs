@@ -414,46 +414,197 @@ describe('Antigravity label script', () => {
     assert.equal(result.stdout, '{}\n');
     assert.equal(result.stderr, '');
   };
+  const told = (event, input, vars) => {
+    fs.writeFileSync(log, '');
+    neutral(agy(event, input, vars));
+    return sent();
+  };
+  // The script keeps one empty file per tool call that has started and not ended.
+  const open = path.join(state, 'herdr', 'agy');
+  const opened = () => (fs.existsSync(open) ? fs.readdirSync(open).sort() : []);
+  const forget = () => fs.rmSync(open, { recursive: true, force: true });
+  beforeEach(forget);
+  // What Antigravity 1.6.3 sends: one line, its keys sorted, the tool call before transcriptPath.
+  const payload = (extra = {}) => {
+    const data = {
+      artifactDirectoryPath: '/srv/u/.gemini/antigravity-cli/brain/c1',
+      conversationId: 'c1',
+      cwd: '/work',
+      lastUserInput: 'say "name":"typed","stepIdx":9,"toolCall": and "invocationNum":7',
+      modelName: 'gemini',
+      rootConversationId: 'c1',
+      transcriptPath: '/srv/u/.gemini/antigravity-cli/brain/c1/transcript_full.jsonl',
+      workspacePaths: ['/work'],
+      ...extra,
+    };
+    return Object.fromEntries(Object.entries(data).sort(([a], [b]) => (a < b ? -1 : 1)));
+  };
+  const tool = (name, stepIdx, args = {}) => ({
+    stepIdx,
+    toolCall: { args, id: `call_${stepIdx}`, name },
+  });
+  const compact = (data) => JSON.stringify(data);
+  const permission = (names) =>
+    `ask --state-label blocked=🔐 permission${names ? ` · ${names}` : ''}`;
+  const QUESTION = 'ask --state-label blocked=❓ question';
+  const NOTHING_OPEN = 'ask --clear-state-labels';
+  const start = (name, step, conversationId = 'c1') =>
+    told('pre', compact(payload({ conversationId, ...tool(name, step) })));
+  const end = (name, step) => told('post', compact(payload({ error: '', ...tool(name, step) })));
 
   test('always answers with an empty JSON object, and reports only inside a herdr pane', () => {
-    for (const event of ['question', 'permission', 'answered', 'stop', 'unknown', ''])
-      neutral(agy(event, '{"toolCall":{"name":"ask_question"}}', {}));
-    assert.deepEqual(calls(), []);
-    neutral(agy('question'));
-    neutral(agy('permission'));
-    neutral(agy('answered'));
+    const strange = { HERDR_ENV: '1', HERDR_PANE_ID: 'w1/../p7' };
+    for (const vars of [{}, strange, { HERDR_ENV: '1' }, { HERDR_PANE_ID: PANE }])
+      for (const event of ['pre', 'post', 'turn', 'stop', 'unknown', ''])
+        neutral(agy(event, compact(payload(tool('run_command', 4))), vars));
     neutral(agy('unknown'));
-    assert.deepEqual(sent(), [
-      'ask --state-label blocked=❓ question',
-      'ask --state-label blocked=🔐 permission',
-      'ask --clear-state-labels',
-    ]);
+    neutral(agy(''));
+    assert.deepEqual(calls(), []);
+    assert.deepEqual(opened(), []);
   });
 
-  test('a stop with background work still running says so', () => {
-    const stop = (input) => {
-      fs.writeFileSync(log, '');
-      neutral(agy('stop', input));
-      return sent();
+  test('a tool that starts is named, and counts as open until it ends', () => {
+    const before = (extra, shape = compact) => {
+      forget();
+      return told('pre', shape(payload(extra)));
     };
-    const busy = [
-      'ask --clear-state-labels',
-      'bg --state-label idle=⏳ background work --state-label done=⏳ background work',
-    ];
-    const idle = ['ask --clear-state-labels', 'bg --clear-state-labels'];
-    assert.deepEqual(stop('{"terminationReason":"NO_TOOL_CALL","fullyIdle":true}'), idle);
-    assert.deepEqual(stop('{"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}'), idle);
-    assert.deepEqual(stop('{"terminationReason":"NO_TOOL_CALL","fullyIdle":false}'), busy);
-    assert.deepEqual(stop('{"terminationReason":"NO_TOOL_CALL"}'), busy);
+    assert.deepEqual(before(tool('run_command', 4)), [permission('run_command')]);
+    assert.deepEqual(opened(), [`${PANE},c1,000004,call_4,run_command`]);
+    assert.deepEqual(before(tool('ask_question', 12)), [QUESTION]);
+
+    // protojson spaces its output differently from build to build, and arguments have names too.
+    const args = { name: 'not this one', nested: { id: 'x', name: 'nor this' } };
+    const indented = (data) => JSON.stringify(data, null, 2);
+    const afterCommas = (data) => compact(data).replaceAll(',"', ', "');
+    for (const shape of [compact, indented, afterCommas]) {
+      const named = [permission('mcp__files.read-all')];
+      assert.deepEqual(before(tool('mcp__files.read-all', 37, args), shape), named);
+      assert.deepEqual(opened(), [`${PANE},c1,000037,call_37,mcp__files.read-all`]);
+    }
+
+    // A name that could not be a tool's, or one too long for a label, is left out.
+    assert.deepEqual(before(tool('rm -rf $(x)', 5)), [permission()]);
+    assert.deepEqual(opened(), [`${PANE},c1,000005,x,`]);
+    assert.deepEqual(before(tool('n'.repeat(49), 5)), [permission()]);
+    assert.deepEqual(before(tool('n'.repeat(48), 5)), [permission('n'.repeat(48))]);
+    const stepless = { toolCall: { args: {}, id: 'c', name: 'read_file' } };
+    assert.deepEqual(before(stepless), [permission('read_file')]);
+    assert.deepEqual(opened(), [`${PANE},c1,999999,c,read_file`]);
+    for (const input of ['not json', '']) {
+      forget();
+      assert.deepEqual(told('pre', input), [permission()]);
+      assert.deepEqual(opened(), [`${PANE},x,999999,x,`]);
+    }
+
+    assert.deepEqual(end('read_file', 5), [permission()], 'the call that ended was another one');
+    assert.deepEqual(told('post', ''), [NOTHING_OPEN]);
+    assert.deepEqual(opened(), []);
+  });
+
+  test('calls made together are all named, each until it ends', () => {
+    assert.deepEqual(start('read_file', 5), [permission('read_file')]);
+    assert.deepEqual(start('run_command', 4), [permission('run_command, read_file')]);
+    assert.deepEqual(start('read_file', 6), [permission('run_command, read_file')], 'named once');
+    assert.deepEqual(end('run_command', 4), [permission('read_file')]);
+    assert.deepEqual(end('read_file', 5), [permission('read_file')]);
+    assert.deepEqual(end('read_file', 6), [NOTHING_OPEN]);
+    assert.deepEqual(opened(), []);
+
+    for (const [step, name] of ['list_dir', 'read_file', 'edit_file', 'write_file'].entries())
+      start(name, step);
+    assert.deepEqual(start('run_command', 9), [permission('list_dir, read_file, edit_file, …')]);
+    assert.deepEqual(start('ask_question', 10), [QUESTION]);
+
+    // A question always waits for an answer; a tool beside it may be running already.
+    forget();
+    start('ask_question', 2);
+    assert.deepEqual(start('run_command', 3), [QUESTION]);
+    forget();
+    start('run_command', 2);
+    assert.deepEqual(start('ask_question', 3), [QUESTION]);
+    assert.deepEqual(end('ask_question', 3), [permission('run_command')]);
+  });
+
+  test('names the tool where the open calls cannot be kept', () => {
+    const vars = { ...IN_PANE, CLAUDE_KIT_STATE_DIR: path.join(log, 'not-a-folder') };
+    const call = compact(payload({ error: '', ...tool('run_command', 4) }));
+    assert.deepEqual(told('pre', call, vars), [permission('run_command')]);
+    assert.deepEqual(told('post', call, vars), [NOTHING_OPEN]);
+  });
+
+  test('a plan that was written waits for a review', () => {
+    const after = (extra) => told('post', compact(payload({ error: '', ...extra })));
+    const plan = '📋 plan approval';
+    const waits = `plan --state-label blocked=${plan} --state-label idle=${plan} --state-label done=${plan}`;
+    const review = { RequestFeedback: true, Summary: 'the plan', UserFacing: true };
+    const artifact = { ArtifactMetadata: review, CodeContent: '# Plan', TargetFile: '/b/plan.md' };
+    assert.deepEqual(after(tool('write_file', 7, artifact)), [NOTHING_OPEN, waits]);
+    assert.deepEqual(after(tool('edit_file', 12, artifact)), [NOTHING_OPEN, waits]);
+
+    // A file that only talks about the flag, and an artifact that asks for no review.
+    const quoted = { CodeContent: '{"ArtifactMetadata":{"RequestFeedback":true}}' };
+    const silent = { ArtifactMetadata: { ...review, RequestFeedback: false } };
+    for (const other of [quoted, silent, {}])
+      assert.deepEqual(after(tool('write_file', 8, other)), [NOTHING_OPEN]);
+  });
+
+  test('a new turn answers the review; a later model call and a subagent do not', () => {
+    const turn = (extra) => told('turn', compact(payload({ initialNumSteps: 3, ...extra })));
+    const answered = ['plan --clear-state-labels', NOTHING_OPEN];
+    assert.deepEqual(turn({ invocationNum: 0 }), answered);
+    assert.deepEqual(turn({}), answered, 'protojson may leave out a zero');
+    assert.deepEqual(turn({ invocationNum: 0, rootConversationId: '' }), answered);
+    assert.deepEqual(turn({ invocationNum: 0, rootConversationId: undefined }), answered);
+    assert.deepEqual(turn({ invocationNum: 0, lastUserInput: 'long '.repeat(40_000) }), answered);
+    assert.deepEqual(turn({ invocationNum: 3 }), []);
+    assert.deepEqual(turn({ invocationNum: 10 }), []);
+    assert.deepEqual(turn({ invocationNum: 0, conversationId: 'c1-sub' }), []);
+    assert.deepEqual(turn({ invocationNum: 0, conversationId: 'c' }), []);
+  });
+
+  test('a call that was refused ends without a hook: the next model call forgets it', () => {
+    const turn = (extra) => told('turn', compact(payload({ initialNumSteps: 3, ...extra })));
+    const ofSubagent = `${PANE},c1-sub,000002,call_2,read_file`;
+    start('run_command', 4);
+    start('read_file', 2, 'c1-sub');
+    assert.deepEqual(turn({ invocationNum: 2 }), [permission('read_file')]);
+    assert.deepEqual(opened(), [ofSubagent]);
+
+    start('run_command', 4);
+    const next = turn({ invocationNum: 1, conversationId: 'c1-sub' });
+    assert.deepEqual(next, [permission('run_command')]);
+    assert.deepEqual(opened(), [`${PANE},c1,000004,call_4,run_command`]);
+
+    // A new turn of the main conversation starts with no open call in the pane at all.
+    start('read_file', 2, 'c1-sub');
+    assert.deepEqual(turn({ invocationNum: 0 }), ['plan --clear-state-labels', NOTHING_OPEN]);
+    assert.deepEqual(opened(), []);
+  });
+
+  test('the end of a turn forgets its open calls, and says when work goes on in the background', () => {
+    const working = 'idle=⏳ background work --state-label done=⏳ background work';
+    const background = `bg --state-label ${working}`;
+    const stop = { continuationActive: false, error: '', terminationReason: 'NO_TOOL_CALL' };
+    const stopped = (extra) => told('stop', compact(payload({ ...stop, ...extra })));
+    const idle = ['bg --clear-state-labels', NOTHING_OPEN];
+    assert.deepEqual(stopped({ fullyIdle: true }), idle);
+    const spaced = '{"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}';
+    assert.deepEqual(told('stop', spaced), idle);
+    assert.deepEqual(stopped({ fullyIdle: false }), [background, NOTHING_OPEN]);
+    assert.deepEqual(stopped({}), [background, NOTHING_OPEN]);
+
+    // Work that goes on in the background may wait for an answer of its own.
+    start('run_command', 4);
+    start('read_file', 2, 'c1-sub');
+    assert.deepEqual(stopped({}), [background, permission('read_file')]);
+    start('run_command', 4);
+    assert.deepEqual(stopped({ fullyIdle: true }), idle);
+    assert.deepEqual(opened(), []);
   });
 
   test('does not fail when herdr is gone', () => {
-    neutral(
-      agy('question', '{}', {
-        ...IN_PANE,
-        PATH: '/usr/bin:/bin',
-        HERDR_BIN_PATH: '/nonexistent/herdr',
-      }),
-    );
+    const gone = { ...IN_PANE, PATH: '/usr/bin:/bin', HERDR_BIN_PATH: '/nonexistent/herdr' };
+    for (const event of ['pre', 'post', 'turn', 'stop'])
+      neutral(agy(event, compact(payload(tool('run_command', 4))), gone));
   });
 });

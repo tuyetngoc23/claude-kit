@@ -138,10 +138,17 @@ function macLevel() {
 export const pressureText = ({ full10 = null, level = null }) =>
   level ? `pressure ${level}` : `pressure full10 ${full10 ?? '?'}%`;
 
-// `verify-tests` and `verify-build` take what the user configured for `verify` before they had a name.
-export function configuredBudget(config, label) {
+// The entry of `memoryGuard.budgets` that counts for a label, or null. `verify-tests` and
+// `verify-build` take what the user configured for `verify` before they had a name.
+export function budgetKey(config, label) {
   const budgets = config?.memoryGuard?.budgets ?? {};
-  return budgets[label] ?? (label.startsWith('verify-') ? budgets.verify : null) ?? {};
+  if (budgets[label] != null) return label;
+  return label.startsWith('verify-') && budgets.verify != null ? 'verify' : null;
+}
+
+export function configuredBudget(config, label) {
+  const key = budgetKey(config, label);
+  return key === null ? {} : config.memoryGuard.budgets[key];
 }
 
 const peaksFile = () => path.join(STATE_DIR, 'peaks.json');

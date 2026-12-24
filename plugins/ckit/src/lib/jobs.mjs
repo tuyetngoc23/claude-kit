@@ -95,9 +95,11 @@ export function plainJobs({
       forgetJob(note.unit);
       continue;
     }
-    const pids = runnerAlive
-      ? descendants(note.runner, table)
-      : [note.group, ...descendants(note.group, table)];
+    // The job is the process that led its group and what came of it. Whatever else runs below
+    // the runner is a helper of its own (`lsof`, `ps`), there at one look and gone at the next.
+    const pids = leaderAlive
+      ? [note.group, ...descendants(note.group, table)]
+      : descendants(note.runner, table);
     jobs.push({
       unit: note.unit,
       dir: null,

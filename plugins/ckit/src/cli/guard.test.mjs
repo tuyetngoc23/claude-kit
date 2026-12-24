@@ -163,6 +163,14 @@ describe('memory', () => {
     assert.deepEqual(memory.configuredBudget(config, 'tests'), { cap: 1 });
     assert.deepEqual(memory.configuredBudget(config, 'build'), {});
     assert.deepEqual(memory.configuredBudget(undefined, 'verify-build'), {});
+    // The entry is named to whoever has to change it.
+    assert.equal(memory.budgetKey(config, 'verify-tests'), 'verify');
+    assert.equal(memory.budgetKey(config, 'tests'), 'tests');
+    assert.equal(memory.budgetKey(config, 'build'), null);
+    assert.equal(memory.budgetKey(undefined, 'verify-build'), null);
+    const own = { memoryGuard: { budgets: { verify: { cap: 5000 }, 'verify-build': {} } } };
+    assert.equal(memory.budgetKey(own, 'verify-build'), 'verify-build');
+    assert.deepEqual(memory.configuredBudget(own, 'verify-build'), {});
   });
 
   test('formats sizes and session tags', () => {
@@ -673,6 +681,19 @@ describe('guard run', () => {
     );
     assert.match(run.stdout, /memory-guard: tests exit 137 /);
     assert.doesNotMatch(run.stdout, /exceeded its cap/);
+    assert.equal(run.status, 137);
+  });
+
+  test('without a scope a killed build is not run again: nothing capped it', () => {
+    const config = configFile('killed-build.json', { floorMB: 0 });
+    const run = ckit(
+      config,
+      ...['run', '--label', 'build', '--reserve', '1', '--wait', '30'],
+      ...['--', 'sh', '-c', 'kill -KILL $$'],
+    );
+    assert.equal(run.stdout.match(/memory-guard: build started /g)?.length, 1, run.stdout);
+    assert.match(run.stdout, /memory-guard: build exit 137 /);
+    assert.doesNotMatch(run.stdout, /runs once more|exceeded its cap/);
     assert.equal(run.status, 137);
   });
 

@@ -116,25 +116,36 @@ export function needFor({
   return Math.min(Math.max(need, MIN_GRANT_MB), capMB);
 }
 
-// The cap rises only when the job came close to it, and never falls below what the previous
-// version had learned (`legacyPeakMB`). `samples` are the measured runs of this command here.
+// The cap of the one run after the kernel killed a job at a cap the guard chose. Half as much
+// again: builds that outgrew the default of 4 G were seen to need 5 to 5.5 G.
+export const raisedCap = (capMB) => Math.ceil(capMB * 1.5);
+
+// The guard's own cap stays one step above the grant, so that a run a little higher than the
+// measured ones (`samples`) is not killed. A cap somebody set (`overrides.cap`) is never moved.
 export function budget(label, overrides = {}, samples = [], totalMB = null) {
   const base = BUDGETS[label] ?? BUDGETS.default;
-  const highest = Math.max(0, ...samples, overrides.legacyPeakMB ?? 0);
+  const measured = Math.max(0, ...samples);
+  // What the previous version had learned keeps the cap where it was.
+  const legacy = overrides.legacyPeakMB ?? 0;
+  // The cap the kernel just killed this job at: its next run is known to take that much.
+  const killedAtMB = overrides.killedAtMB ?? 0;
   const ceiling = totalMB ? Math.max(512, totalMB - (overrides.floorMB ?? FLOOR_MB)) : Infinity;
-  const capMB = Math.min(
-    overrides.cap ?? Math.max(base.cap, highest ? highest + STEP_MB : 0),
-    ceiling,
+  const own = Math.max(
+    base.cap,
+    measured ? withMargin(measured) + STEP_MB : 0,
+    legacy ? legacy + STEP_MB : 0,
+    killedAtMB ? raisedCap(killedAtMB) : 0,
   );
+  const capMB = Math.min(overrides.cap ?? own, ceiling);
   const needMB = needFor({
     baseMB: base.reserve,
     samples,
     reserveMB: overrides.reserve ?? null,
     capMB,
     mode: overrides.mode,
-    hintMB: overrides.legacyPeakMB ?? 0,
+    hintMB: legacy,
   });
-  return { label, capMB, needMB };
+  return { label, capMB, needMB: Math.min(capMB, Math.max(needMB, killedAtMB)) };
 }
 
 export const swapShort = ({ swapFreeMB, swapTotalMB }) =>
