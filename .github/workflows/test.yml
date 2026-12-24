@@ -12,14 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Intel Macs: GitHub's arm64 Macs are short of capacity and cancel jobs that never got a runner.
-        os: [ubuntu-latest, macos-26-intel]
+        os: [ubuntu-latest, macos-latest]
         node: [20, 22, 24, 26]
-        # Ubuntu runs every version and the path macOS takes, so macOS runs the oldest and the newest.
+        # GitHub's arm64 Macs are short of capacity and cancel jobs that never got a runner: macOS
+        # runs one job less until that is over. Ubuntu runs Node 24 and the path macOS takes.
         exclude:
-          - os: macos-26-intel
-            node: 22
-          - os: macos-26-intel
+          - os: macos-latest
             node: 24
     steps:
       - uses: actions/checkout@v7
