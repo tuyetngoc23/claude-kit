@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { isAvailable } from '../lib/scope.mjs';
+import { expectedCgroupDir, isAvailable } from '../lib/scope.mjs';
 
 const asked = process.env.CLAUDE_KIT_TEST_SYSTEMD === '1';
 const skip = !asked
@@ -52,6 +52,14 @@ const ALLOCATOR = [
   '  setTimeout(grow, 20);',
   '};',
   'grow();',
+];
+
+// Starts the guarded job it is given from inside the job it runs in, and says how that one ended.
+const NESTED = [
+  "import { spawnSync } from 'node:child_process';",
+  'const [bin, ...inner] = process.argv.slice(2);',
+  "const run = spawnSync(process.execPath, [bin, 'guard', 'run', ...inner], { stdio: 'inherit' });",
+  'console.log(`inner exit ${run.status}`);',
 ];
 
 // The memory readings come from a file, so a test decides what the guard believes about the
@@ -394,6 +402,56 @@ describe('jobs in real scopes', { skip }, () => {
     assert.equal(await older.exit, 0, older.out());
     assert.doesNotMatch(older.out(), /was stopped/);
     assert.equal(younger.out().match(/memory-guard: tests exit /g).length, 1);
+    assert.equal(units(), '');
+  });
+
+  test('a job started inside another job starts and grows on the room kept for that job', async () => {
+    const machine = world('nested');
+    // Above the floor there is room for what the outer job is granted and 40 MB more.
+    machine.setMemory({ availableMB: 2048 + 2560 + 40 });
+    machine.go();
+    const nest = path.join(machine.dir, 'nest.mjs');
+    fs.writeFileSync(nest, NESTED.join('\n'));
+    const inner = ['--label', 'install', '--reserve', '128', '--cap', '900', '--'];
+    const run = machine.start(
+      ...['run', '--label', 'tests', '--', process.execPath, nest, bin],
+      ...[...inner, ...machine.job(300, 1500)],
+    );
+    assert.equal(await run.exit, 0, run.out());
+    assert.match(run.out(), /^inner exit 0$/m);
+    assert.match(
+      run.out(),
+      /^memory-guard: install starts as a part of tests, the job it runs in: it needs 128M, and the room kept for tests is not held against it, which leaves 2\.5G for jobs$/m,
+    );
+    // Its grant grew on that room as well: held at 128M it would have been stopped as blocked.
+    const summary = /memory-guard: install exit 0 in \d+s · peak \S+ \(cap 900M\) · granted (\d+)M/;
+    assert.ok(Number(summary.exec(run.out())?.[1]) >= 300, run.out());
+    assert.ok(machine.events().some((event) => event.type === 'extended'));
+    assert.equal(units(), '');
+  });
+
+  test('a job that is killed takes the job started inside it with it', async () => {
+    const machine = world('nested-killed');
+    machine.go();
+    const nest = path.join(machine.dir, 'nest.mjs');
+    fs.writeFileSync(nest, NESTED.join('\n'));
+    const inner = ['--label', 'default', '--reserve', '128', '--'];
+    const run = machine.start(
+      ...['run', '--label', 'install', '--reserve', '300', '--', process.execPath, nest, bin],
+      ...[...inner, ...machine.job(48, 120_000)],
+    );
+    await run.saw(/default started/);
+    const unit = /install started[^\n]* · scope (\S+)/.exec(run.out())?.[1];
+    // As the guard stops a job on a machine that is short, and as the kernel does at a cap: every
+    // process of the outer scope at once, the runner of the inner job among them.
+    fs.writeFileSync(path.join(expectedCgroupDir(unit), 'cgroup.kill'), '1');
+    assert.equal(await run.exit, 137, run.out());
+    // The inner job ran in a scope of its own, which that kill did not reach.
+    assert.match(run.out(), /memory-guard: install exit 137 in [^\n]* · leftovers killed [1-9]/);
+    const left = spawnSync('pgrep', ['-f', path.join(machine.dir, 'alloc.mjs')], {
+      encoding: 'utf8',
+    });
+    assert.equal(left.stdout.trim(), '', run.out());
     assert.equal(units(), '');
   });
 });

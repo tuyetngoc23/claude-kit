@@ -10,6 +10,8 @@ import {
   blockedSample,
   budget as budgetOf,
   commandKey,
+  enclosing,
+  family,
   freeForJobs,
   headroom,
   isBatch,
@@ -19,7 +21,7 @@ import {
 } from '../lib/grant.mjs';
 import { idleWatch } from '../lib/idle.mjs';
 import { onPath } from '../lib/installs.mjs';
-import { forgetJob, guardJobs, noteJob, plainJobs } from '../lib/jobs.mjs';
+import { forgetJob, guardJobs, noteJob, partsOf, plainJobs, stopJobs } from '../lib/jobs.mjs';
 import {
   budgetKey,
   configuredBudget,
@@ -194,7 +196,12 @@ async function attempt(job, budget, queue, live) {
     const tree = descendants(child.pid);
     const killed = killGroup(child.pid);
     forgetJob(unit);
-    return killed + killProcesses([...new Set([...living(tree), ...escapedProcesses(unit)])]);
+    // A job started inside this one leads a group of its own, and its runner may have died
+    // with this job's group: nobody else would end what it ran.
+    const parts = stopJobs(partsOf(unit));
+    const inParts = parts.reduce((sum, part) => sum + part.killed, 0);
+    const left = [...new Set([...living(tree), ...escapedProcesses(unit)])];
+    return killed + inParts + killProcesses(left);
   };
   // The start lock is let go whatever becomes of the start: held on, it would stop every job.
   try {
@@ -233,6 +240,7 @@ async function attempt(job, budget, queue, live) {
           repo: path.basename(ROOT),
           runner: process.pid,
           born,
+          around: enclosing(),
           group: child.pid,
           groupBorn: startTicks(child.pid),
         });
@@ -318,12 +326,16 @@ async function waitForMemory(job, budget, queue, budgetMs) {
       const sure = check(job, budget, queue);
       if (sure.ok) {
         if (sure.kind === 'alone') console.log(aloneLine(job.label, budget.needMB, sure));
+        if (sure.kind === 'inside') console.log(insideLine(job.label, budget.needMB, sure));
+        if (sure.kind === 'first') console.log(firstLine(job.label, sure));
         return done(true);
       }
       releaseLock();
     }
     const reason = verdict.ok ? 'another guard is starting a job' : verdict.reason;
-    const running = verdict.running.length ? `; running: ${holders(verdict.running)}` : '';
+    const beside = verdict.running.length ? `; running: ${holders(verdict.running)}` : '';
+    const apart = verdict.hosting.length ? `; not waited for: ${waitsItself(verdict.hosting)}` : '';
+    const running = `${beside}${apart}`;
     const elapsed = Date.now() - startedAt;
     hopelessSince = verdict.hopeless ? (hopelessSince ?? Date.now()) : null;
     const hopelessFor = hopelessSince === null ? 0 : Date.now() - hopelessSince;
@@ -333,7 +345,7 @@ async function waitForMemory(job, budget, queue, budgetMs) {
         : Infinity;
     if (hopelessLeft <= 0) {
       console.error(
-        `memory-guard: gave up after ${Math.round(elapsed / 1000)}s: ${reason}, and no running job will give that much back${running}. Largest users of memory: ${consumers()}. Waiting or retrying will not help; tell the user what to close, or narrow the job.`,
+        `memory-guard: gave up after ${Math.round(elapsed / 1000)}s: ${reason}, and no ${verdict.inside.length ? 'other ' : ''}running job will give that much back${running}. Largest users of memory: ${consumers()}. ${retryAdvice(verdict.hosting)}`,
       );
       return done(false);
     }
@@ -351,6 +363,7 @@ async function waitForMemory(job, budget, queue, budgetMs) {
         label: job.label,
         hopeless: verdict.hopeless,
         turn: verdict.kind === 'turn',
+        around: enclosing(),
       });
     if (elapsed - lastProgress >= PROGRESS_MS) {
       console.log(`memory-guard: waiting for memory (${reason})${running}`);
@@ -361,10 +374,36 @@ async function waitForMemory(job, budget, queue, budgetMs) {
   }
 }
 
+// A job in which a job of its own waits is named apart: it runs, and yet nobody waits for it.
+const hostNames = (hosting) => [...new Set(hosting.map((job) => job.label))].join(', ');
+const waitsItself = (hosting) =>
+  `${hostNames(hosting)}, which ${hosting.length > 1 ? 'wait' : 'waits'} for a job of ${hosting.length > 1 ? 'their' : 'its'} own`;
+
+// A job that was not waited for ends once its own part has run: then a new run may find room.
+const retryAdvice = (hosting) =>
+  hosting.length
+    ? `Waiting will not help: run it again once ${hostNames(hosting)} ${hosting.length > 1 ? 'have' : 'has'} ended, tell the user what to close, or narrow the job.`
+    : 'Waiting or retrying will not help; tell the user what to close, or narrow the job.';
+
 // Said at such a start, so that whoever reads the run sees why it began with less room than
 // it asked for.
-const aloneLine = (label, needMB, { freeForJobsMB, running }) =>
-  `memory-guard: ${label} starts on the system's verdict: it needs ${formatMB(needMB)} and the numbers leave ${formatMB(freeForJobsMB)} for jobs, but the system reports its memory as normal and ${running.length ? 'only jobs that stay up run beside it' : 'no other job runs'}`;
+const aloneLine = (label, needMB, { freeForJobsMB, running, inside, hosting }) => {
+  const part = inside.length ? `, it is a part of ${inside.at(-1).label} (the job it runs in)` : '';
+  const beside = running.length ? 'only jobs that stay up run beside it' : 'no other job runs';
+  const but = hosting.length ? `, apart from ${waitsItself(hosting)}` : '';
+  return `memory-guard: ${label} starts on the system's verdict: it needs ${formatMB(needMB)} and the numbers leave ${formatMB(freeForJobsMB)} for jobs, but the system reports its memory as normal${part} and ${beside}${but}`;
+};
+
+// Said when a job fits only because the room kept for the job it runs in is not held against it.
+const insideLine = (label, needMB, { freeForJobsMB, inside, hosting }) => {
+  const outer = inside.at(-1).label;
+  const too = hosting.length ? `, nor is that kept for ${waitsItself(hosting)}` : '';
+  return `memory-guard: ${label} starts as a part of ${outer}, the job it runs in: it needs ${formatMB(needMB)}, and the room kept for ${outer} is not held against it${too}, which leaves ${formatMB(freeForJobsMB)} for jobs`;
+};
+
+// Said when only the queue stood in its way: a job that waits may wait for the job it runs in.
+const firstLine = (label, { inside }) =>
+  `memory-guard: ${label} starts as a part of ${inside.at(-1).label}, the job it runs in, and so before the jobs that have waited longer for memory`;
 
 // Summed per program: the sum counts shared pages more than once, which is fine for naming the
 // few programs worth closing.
@@ -387,6 +426,9 @@ function check(job, budget, queue) {
   const mem = readMemory();
   const psi = readPressure();
   const running = guardJobs(job.scoped).filter((scope) => scope.runner !== process.pid);
+  const around = enclosing();
+  // Only a job that is a part of another reads which jobs a waiting job was started in.
+  const hosts = around.length ? queue.hosts() : [];
   const creditMB = swapCredit({ ...mem, some10: psi.some10, setting: job.settings.swapCredit });
   const verdict = admission({
     availableMB: mem.availableMB,
@@ -397,9 +439,12 @@ function check(job, budget, queue) {
     floorMB: job.floorMB,
     creditMB,
     aheadMB: queue.aheadMB(),
-    around: process.env.CLAUDE_KIT_GUARD_UNIT || null,
+    around,
+    hosts,
   });
-  return { ...verdict, running };
+  // The jobs this one runs in are named apart, and so are those it does not wait for.
+  const { inside, hosting, others } = family(running, around, hosts);
+  return { ...verdict, inside, hosting, running: others };
 }
 
 // ionice and choom are Linux-only and a minimal system may lack nice; none may keep a job from
@@ -473,7 +518,7 @@ async function watch({ job, budget, queue, child, dir: firstDir, exited, idleOf,
         job: () => readJob(dir),
         machine: machineReader(dir),
         jobs: dir ? () => siblingScopes(dir) : plainVictims(),
-        free: () => freeNow(dir, job),
+        free: () => freeNow(dir, job, queue),
       },
       act: {
         assert: (grantMB) => assertLimits(dir, grantMB, budget.capMB),
@@ -536,7 +581,7 @@ async function watch({ job, budget, queue, child, dir: firstDir, exited, idleOf,
     } else {
       if (at - yieldLookAt < YIELD_LOOK_MS) return;
       yieldLookAt = at;
-      const waiter = yieldsTo({ idleSeconds, waiters: queue.waiters(), now: at });
+      const waiter = yieldsTo({ idleSeconds, waiters: queue.waiters(), now: at, unit });
       if (!waiter) return;
       console.log(
         `memory-guard: ${label} was not used for ${Math.round(idleSeconds)}s (${where}) and ${waiter.label} has waited ${Math.round((at - waiter.since) / 1000)}s for memory, so it is stopped to make room. Start it again when it is needed.`,
@@ -651,10 +696,13 @@ function plainVictims() {
 
 // What is free for jobs right now, read without starting a process. A job held at its grant
 // raises the pressure reading by itself, so pressure does not lower the swap credit here.
-function freeNow(dir, { floorMB, settings }) {
+function freeNow(dir, { floorMB, settings }, queue) {
   const mem = readMemory();
   const creditMB = swapCredit({ ...mem, setting: settings.swapCredit });
-  const running = siblingScopes(dir);
+  // As at its start, the room kept for the jobs this one runs in is not held against it.
+  const around = enclosing();
+  const hosts = around.length ? queue.hosts() : [];
+  const running = family(siblingScopes(dir), around, hosts).others;
   return freeForJobs({ availableMB: mem.availableMB, creditMB, floorMB, running }) ?? Infinity;
 }
 
@@ -679,6 +727,8 @@ async function waitForCgroup(unit, child) {
 
 function childEnv(budget, unit, label) {
   const env = { ...process.env, CLAUDE_KIT_GUARD_UNIT: unit, CLAUDE_KIT_GUARD_LABEL: label };
+  // A job started from inside this one reads here every job it is a part of.
+  env.CLAUDE_KIT_GUARD_CHAIN = [...enclosing(), unit].join(',');
   if (!/max-old-space-size/.test(env.NODE_OPTIONS ?? ''))
     env.NODE_OPTIONS =
       `${env.NODE_OPTIONS ?? ''} --max-old-space-size=${Math.floor(budget.capMB * 0.7)}`.trim();

@@ -1,7 +1,7 @@
 // Usage: ckit guard status | run [--label <kind>] [--reserve <MB>] [--cap <MB>] [--wait <s>] [--session <id>]
 //        [--idle <s>] (-- <argv...> | --shell '<command>') | release [--session <id>] [--label <kind>] [--all] [--force]
 import { loadConfig } from '../lib/config.mjs';
-import { admission, swapCredit } from '../lib/grant.mjs';
+import { admission, enclosing, family, swapCredit } from '../lib/grant.mjs';
 import { temporaryEntries } from '../lib/installs.mjs';
 import { guardJobs, stopJobs } from '../lib/jobs.mjs';
 import {
@@ -58,6 +58,9 @@ function status() {
     some10: psi.some10,
     setting: config.memoryGuard?.swapCredit,
   });
+  // Asked from inside a job, it answers for a job started there, as the start of one would.
+  const around = enclosing();
+  const queue = openQueue(scoped);
   const verdict = admission({
     availableMB: mem.availableMB,
     full10: psi.full10,
@@ -66,7 +69,11 @@ function status() {
     needMB: 0,
     floorMB,
     creditMB,
+    around,
+    hosts: around.length ? queue.hosts() : [],
   });
+  const { inside } = family(running, around);
+  const part = inside.length ? ` as a part of ${inside.at(-1).label}` : '';
   const peaks = Object.entries(readPeaks()).map(
     ([label, peak]) =>
       `${label} ${formatMB(peak?.peakMB)} (${String(peak?.at ?? '?').slice(0, 10)})`,
@@ -84,9 +91,9 @@ function status() {
       ? ' · while the system reports its memory as normal, one job at a time starts whatever is free'
       : '';
   console.log(
-    `budget: floor ${formatMB(floorMB)} · free for jobs ${formatMB(verdict.freeForJobsMB)}${creditMB > 0 ? `, ${formatMB(creditMB)} of it swap credit` : ''} · running ${running.length}${running.length ? `: ${holders(running)}` : ''}${alone}`,
+    `budget: floor ${formatMB(floorMB)} · free for jobs ${formatMB(verdict.freeForJobsMB)}${part}${creditMB > 0 ? `, ${formatMB(creditMB)} of it swap credit` : ''} · running ${running.length}${running.length ? `: ${holders(running)}` : ''}${alone}`,
   );
-  console.log(`waiting: ${waiting(scoped)}`);
+  console.log(`waiting: ${waiting(queue)}`);
   console.log(`peaks: ${peaks.length ? peaks.join(' · ') : 'none measured yet'}`);
   console.log(
     `orphans: ${orphans.length ? `${toKill.length} killed on release${toKill.length ? ` (${describeProcesses(toKill)})` : ''}, ${toReview.length} to review${toReview.length ? ` (${describeProcesses(toReview)})` : ''}` : 'none'}`,
@@ -97,8 +104,8 @@ function status() {
   return 0;
 }
 
-function waiting(scoped, now = Date.now()) {
-  const jobs = openQueue(scoped).waiters();
+function waiting(queue, now = Date.now()) {
+  const jobs = queue.waiters();
   if (!jobs.length) return 'none';
   const why = (job) => {
     if (job.hopeless) return ', no running job will give that much back';

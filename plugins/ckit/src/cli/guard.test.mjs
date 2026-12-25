@@ -562,6 +562,34 @@ describe('scope', () => {
     },
   );
 
+  test(
+    'a process of a job started inside another job is found for either job',
+    { skip: needsProc },
+    async () => {
+      const line = 'ckit-mg-test-outer,ckit-mg-test-mid,ckit-mg-test-inner';
+      const child = spawn('sleep', ['30'], {
+        env: {
+          ...process.env,
+          CLAUDE_KIT_GUARD_UNIT: 'ckit-mg-test-inner',
+          CLAUDE_KIT_GUARD_CHAIN: line,
+        },
+        stdio: 'ignore',
+      });
+      await new Promise((resolve) => child.on('spawn', resolve));
+      try {
+        assert.equal(scope.guardUnitOf(child.pid), 'ckit-mg-test-inner');
+        for (const unit of line.split(','))
+          assert.ok(scope.escapedProcesses(`${unit}.scope`).includes(child.pid), unit);
+        // A job is named whole: one whose name only begins like it is another job.
+        assert.ok(!scope.escapedProcesses('ckit-mg-test-out').includes(child.pid));
+        assert.ok(!scope.escapedProcesses('ckit-mg-test-inner-2').includes(child.pid));
+      } finally {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.on('exit', resolve));
+      }
+    },
+  );
+
   test('isAvailable is off when disabled', () => assert.equal(scope.isAvailable(), false));
 });
 
