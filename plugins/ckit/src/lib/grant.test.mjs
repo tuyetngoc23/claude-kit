@@ -7,6 +7,8 @@ import {
   blockedSample,
   budget,
   commandKey,
+  enclosing,
+  family,
   freeForJobs,
   givesBack,
   headroom,
@@ -271,6 +273,280 @@ describe('admission', () => {
     assert.equal(admission({ availableMB: 9000, needMB: 100, level: 'warning' }).ok, true);
     assert.equal(admission({ availableMB: null, needMB: 100, level: 'normal' }).ok, true);
   });
+
+  // A Mac with 7 GB: about 3 G can be handed out, and 1 G of that is left above the floor.
+  const small = { availableMB: 3072, needMB: 1536 };
+
+  test('where the system calls its memory normal, a job that is alone starts above what is free', () => {
+    assert.deepEqual(admission({ ...small, level: 'normal' }), {
+      ok: true,
+      kind: 'alone',
+      hopeless: false,
+      freeForJobsMB: 1024,
+      reason: '',
+    });
+    // Jobs that stay up do not count: with them counted, no test would run beside a dev server.
+    const up = [{ label: 'serve', plain: true, reserveMB: 2048, currentMB: 900, ageS: 900 }];
+    assert.equal(admission({ ...small, level: 'normal', running: up }).kind, 'alone');
+    // What fits by the numbers needs no verdict.
+    assert.equal(admission({ availableMB: 9000, needMB: 1536, level: 'normal' }).kind, '');
+  });
+
+  test('there a job that is not alone waits for its turn, and is not given up on', () => {
+    const tests = [
+      { label: 'tests', unit: 'u-tests', plain: true, reserveMB: 2560, currentMB: 400, ageS: 20 },
+    ];
+    const beside = admission({ ...small, level: 'normal', running: tests });
+    assert.deepEqual([beside.ok, beside.kind, beside.hopeless], [false, 'turn', false]);
+    assert.equal(beside.reason, 'needs 1.5G, free for jobs -1.1G; waits for its turn');
+    const behind = admission({ ...small, level: 'normal', aheadMB: 1536 });
+    assert.deepEqual([behind.ok, behind.kind, behind.hopeless], [false, 'turn', false]);
+    assert.match(
+      behind.reason,
+      /of which 1\.5G is kept for jobs that have waited longer; waits for its turn$/,
+    );
+    // An unused dev server stops for a job that waits for memory, not for one that waits its turn.
+    const waiter = { label: 'tests', hopeless: false, since: 0 };
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [waiter], now: 20_000 }), waiter);
+    assert.equal(
+      yieldsTo({ idleSeconds: 70, waiters: [{ ...waiter, turn: true }], now: 20_000 }),
+      null,
+    );
+  });
+
+  test('there a job that the numbers will serve waits for memory, as anywhere', () => {
+    const busy = { label: 'tests', plain: true, reserveMB: 2560, currentMB: 2400, ageS: 20 };
+    const server = { label: 'serve', plain: true, managed: true, reserveMB: 2048, currentMB: 1800 };
+    const roomy = { availableMB: 4500, needMB: 3072, running: [busy, { ...server, ageS: 900 }] };
+    const waits = admission({ ...roomy, level: 'normal' });
+    // An unused server still makes way for it: with that memory it runs beside the tests.
+    assert.deepEqual(waits, admission(roomy));
+    assert.deepEqual(
+      [waits.kind, waits.hopeless, waits.reason],
+      ['memory', false, 'needs 3.0G, free for jobs 2.0G'],
+    );
+  });
+
+  test('a warning, or a system without a verdict, leaves the numbers to decide', () => {
+    const warned = admission({ ...small, level: 'warning' });
+    assert.deepEqual([warned.ok, warned.kind, warned.hopeless], [false, 'memory', true]);
+    assert.equal(
+      warned.reason,
+      'needs 1.5G, free for jobs 1.0G (the system reports memory pressure: warning)',
+    );
+    const silent = admission(small);
+    assert.deepEqual(
+      [silent.ok, silent.hopeless, silent.reason],
+      [false, true, 'needs 1.5G, free for jobs 1.0G'],
+    );
+    assert.equal(admission({ ...small, level: 'critical' }).kind, 'pressure');
+  });
+});
+
+describe('a job started inside another job', () => {
+  const tests = {
+    ...{ label: 'tests', unit: 'u-tests', plain: true },
+    ...{ reserveMB: 2560, currentMB: 106, ageS: 20 },
+  };
+  const other = {
+    ...{ label: 'build', unit: 'u-other', plain: true },
+    ...{ reserveMB: 3072, currentMB: 1000, ageS: 30 },
+  };
+  // 2652 MB are above the floor, and the tests hold back 2454 of them that they do not use.
+  const tight = { availableMB: 4700, needMB: 1536, running: [tests] };
+
+  test('the jobs around a process are read from its environment', () => {
+    assert.deepEqual(enclosing({}), []);
+    assert.deepEqual(enclosing({ CLAUDE_KIT_GUARD_UNIT: 'b' }), ['b']);
+    const line = { CLAUDE_KIT_GUARD_UNIT: 'b', CLAUDE_KIT_GUARD_CHAIN: 'a,b' };
+    assert.deepEqual(enclosing(line), ['a', 'b']);
+    // A line that does not end in the job itself was left by a job that is not around it.
+    assert.deepEqual(enclosing({ ...line, CLAUDE_KIT_GUARD_UNIT: 'c' }), ['c']);
+    // Whoever takes the first variable away says that the process is in no job.
+    assert.deepEqual(enclosing({ CLAUDE_KIT_GUARD_CHAIN: 'a,b' }), []);
+  });
+
+  test('of the jobs around it only those that still run count, the nearest last', () => {
+    const running = [{ unit: 'b' }, { unit: 'x' }, { unit: 'a' }];
+    assert.deepEqual(family(running, ['a', 'b', 'gone']), {
+      inside: [{ unit: 'a' }, { unit: 'b' }],
+      hosting: [],
+      others: [{ unit: 'x' }],
+    });
+    assert.equal(family(running, ['gone']).others, running);
+    assert.equal(family(running).others, running);
+    // systemd lists a running job by its scope; the job was told that name without the ending.
+    const scoped = [{ unit: 'ckit-mg-a-tests-1.scope' }, { label: 'serve' }];
+    assert.deepEqual(family(scoped, ['ckit-mg-a-tests-1']).inside, [scoped[0]]);
+    assert.deepEqual(family(scoped, [null, '']).inside, []);
+  });
+
+  test('counted like any other job it would wait for the job that waits for it', () => {
+    const apart = admission(tight);
+    assert.deepEqual(
+      [apart.ok, apart.kind, apart.hopeless, apart.reason],
+      [false, 'memory', false, 'needs 1.5G, free for jobs 198M'],
+    );
+  });
+
+  test('the room kept for the job it runs in is not held against it', () => {
+    assert.deepEqual(admission({ ...tight, around: ['u-tests'] }), {
+      ok: true,
+      kind: 'inside',
+      hopeless: false,
+      freeForJobsMB: 2652,
+      reason: '',
+    });
+    // A runner of an older ckit names the one job around it.
+    assert.equal(admission({ ...tight, around: 'u-tests' }).kind, 'inside');
+    // With room for both by the numbers there is nothing to say at the start.
+    assert.equal(admission({ ...tight, availableMB: 9000, around: ['u-tests'] }).kind, '');
+    // A job that has ended is around nothing, also when its name is still in the environment.
+    assert.deepEqual(admission({ ...tight, around: ['gone'] }), admission(tight));
+    assert.deepEqual(admission({ ...tight, around: null }), admission(tight));
+    // Memory that cannot be read holds nothing back, inside a job or not.
+    assert.equal(admission({ ...tight, availableMB: null, around: ['u-tests'] }).kind, '');
+  });
+
+  test('every job around it counts as one with it', () => {
+    const build = { ...other, unit: 'u-build', currentMB: 200 };
+    const both = { availableMB: 5200, needMB: 1536, running: [tests, build] };
+    // Knowing only the build it runs in, it would wait for the tests that wait for the build.
+    const half = admission({ ...both, around: ['u-build'] });
+    assert.deepEqual(
+      [half.ok, half.hopeless, half.reason],
+      [false, false, 'needs 1.5G, free for jobs 698M as a part of build'],
+    );
+    const whole = admission({ ...both, around: ['u-tests', 'u-build'] });
+    assert.deepEqual([whole.ok, whole.kind, whole.freeForJobsMB], [true, 'inside', 3152]);
+  });
+
+  test('it does not wait behind the jobs that wait: one of them may wait for the job it runs in', () => {
+    assert.equal(admission({ ...tight, around: ['u-tests'], aheadMB: 2560 }).kind, 'inside');
+    // With room by the numbers only the queue stood in its way, and the start says that.
+    const roomy = { ...tight, availableMB: 9000, aheadMB: 6000 };
+    const first = admission({ ...roomy, around: ['u-tests'] });
+    assert.deepEqual([first.ok, first.kind, first.freeForJobsMB], [true, 'first', 6952]);
+    // A job of its own does wait: what is kept for those before it is not its to take.
+    const late = admission({ ...roomy, running: [] });
+    assert.equal(late.ok, false);
+    assert.match(late.reason, /of which 5\.9G is kept for jobs that have waited longer$/);
+  });
+
+  test('what another job holds still counts, and only such a job gives memory back', () => {
+    const beside = admission({ ...tight, running: [tests, other], around: ['u-tests'] });
+    assert.deepEqual(
+      [beside.ok, beside.kind, beside.hopeless, beside.reason],
+      [false, 'memory', false, 'needs 1.5G, free for jobs 580M as a part of tests'],
+    );
+    // On a machine that is short the job it runs in is not waited for: it would never end first.
+    const short = admission({ ...tight, availableMB: 3000, around: ['u-tests'] });
+    assert.deepEqual(
+      [short.ok, short.kind, short.hopeless, short.reason],
+      [false, 'memory', true, 'needs 1.5G, free for jobs 952M as a part of tests'],
+    );
+  });
+
+  // A second line: a job that is no part of this one's, in which a job of its own waits.
+  const host = {
+    ...{ label: 'build', unit: 'u-host', plain: true },
+    ...{ reserveMB: 2560, currentMB: 100, ageS: 30 },
+  };
+  const lines = { availableMB: 6000, needMB: 2560, running: [tests, host], around: ['u-tests'] };
+
+  test('the jobs in which a job waits are told apart from the jobs it waits for', () => {
+    const running = [{ unit: 'a' }, { unit: 'b' }, { unit: 'x' }];
+    assert.deepEqual(family(running, ['a'], ['x', 'a', 'gone']), {
+      inside: [{ unit: 'a' }],
+      hosting: [{ unit: 'x' }],
+      others: [{ unit: 'b' }],
+    });
+    // Only a job that is itself a part of a job reads them: any other job waits for all.
+    assert.deepEqual(family(running, [], ['x']), { inside: [], hosting: [], others: running });
+    const scoped = [{ unit: 'ckit-mg-a-tests-1.scope' }, { unit: 'ckit-mg-b-build-2.scope' }];
+    const told = family(scoped, ['ckit-mg-a-tests-1'], ['ckit-mg-b-build-2']);
+    assert.deepEqual(told.hosting, [scoped[1]]);
+    assert.deepEqual(told.others, []);
+  });
+
+  test('two lines would wait for each other: each for the job that waits for the other', () => {
+    const stuck = admission(lines);
+    assert.deepEqual(
+      [stuck.ok, stuck.kind, stuck.hopeless, stuck.reason],
+      [false, 'memory', false, 'needs 2.5G, free for jobs 1.5G as a part of tests'],
+    );
+  });
+
+  test('a job in which a job of another line waits is not waited for, nor is its room held back', () => {
+    assert.deepEqual(admission({ ...lines, hosts: ['u-host'] }), {
+      ok: true,
+      kind: 'inside',
+      hopeless: false,
+      freeForJobsMB: 3952,
+      reason: '',
+    });
+    // The job it runs in is one of them to the other line, and its own all the same.
+    assert.deepEqual(admission({ ...lines, hosts: ['u-tests'] }), admission(lines));
+    // A job that is a part of no job waits for every job: each of them ends by itself.
+    const apart = { ...lines, around: [] };
+    assert.deepEqual(admission({ ...apart, hosts: ['u-host', 'u-tests'] }), admission(apart));
+  });
+
+  test('such a job gives nothing back either: without it the machine has room, or the wait is given up', () => {
+    const short = admission({ ...lines, availableMB: 4000, hosts: ['u-host'] });
+    assert.deepEqual(
+      [short.ok, short.kind, short.hopeless, short.reason],
+      [false, 'memory', true, 'needs 2.5G, free for jobs 1.9G as a part of tests'],
+    );
+    // A job that runs and waits for nothing still counts, and ends by itself.
+    const beside = admission({ ...lines, running: [tests, host, other], hosts: ['u-host'] });
+    assert.deepEqual(
+      [beside.ok, beside.kind, beside.hopeless, beside.reason],
+      [false, 'memory', false, 'needs 2.5G, free for jobs 1.8G as a part of tests'],
+    );
+  });
+
+  test('where the system calls its memory normal it shares the turn of the job it runs in', () => {
+    const mac = { availableMB: 3072, needMB: 1536, level: 'normal', running: [tests] };
+    assert.deepEqual(admission({ ...mac, around: ['u-tests'] }), {
+      ok: true,
+      kind: 'alone',
+      hopeless: false,
+      freeForJobsMB: 1024,
+      reason: '',
+    });
+    assert.equal(admission({ ...mac, around: ['u-tests'], aheadMB: 1536 }).kind, 'alone');
+    // A job of another line runs: it ends by itself, so this one takes the turn after it.
+    const light = { ...other, label: 'typecheck', reserveMB: 512, currentMB: 500 };
+    const turn = admission({ ...mac, running: [tests, light], around: ['u-tests'] });
+    assert.deepEqual(
+      [turn.ok, turn.kind, turn.hopeless, turn.reason],
+      [
+        false,
+        'turn',
+        false,
+        'needs 1.5G, free for jobs 1012M as a part of tests; waits for its turn',
+      ],
+    );
+    const warned = admission({ ...mac, level: 'warning', around: ['u-tests'] });
+    assert.deepEqual([warned.kind, warned.hopeless], ['memory', true]);
+    assert.equal(
+      warned.reason,
+      'needs 1.5G, free for jobs 1.0G as a part of tests (the system reports memory pressure: warning)',
+    );
+    assert.equal(admission({ ...mac, level: 'critical', around: ['u-tests'] }).kind, 'pressure');
+  });
+
+  test('there two lines take turns: the job in which a job waits is no job that runs beside it', () => {
+    const mac = { ...lines, availableMB: 3072, needMB: 1536, level: 'normal' };
+    const stuck = admission(mac);
+    assert.deepEqual([stuck.ok, stuck.kind, stuck.hopeless], [false, 'turn', false]);
+    const turn = admission({ ...mac, hosts: ['u-host'] });
+    assert.deepEqual([turn.ok, turn.kind, turn.freeForJobsMB], [true, 'alone', 1024]);
+    // Under a warning the numbers decide, and they are short without that job as well.
+    const warned = admission({ ...mac, level: 'warning', hosts: ['u-host'] });
+    assert.deepEqual([warned.ok, warned.kind, warned.hopeless], [false, 'memory', true]);
+  });
 });
 
 describe('a grant that follows the job', () => {
@@ -329,6 +605,11 @@ describe('a grant that follows the job', () => {
       null,
     );
     assert.equal(yieldsTo({ idleSeconds: 70, waiters: [], now }), null);
+    // A job started inside the unused one would end with it: there is nothing to make way for.
+    const own = { ...build, around: ['u-other', 'u-serve'] };
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [own], now, unit: 'u-serve' }), null);
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [own, build], now, unit: 'u-serve' }), build);
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [own], now, unit: 'u-chrome' }), own);
   });
 
   test('a long-running job is trimmed to its use plus a margin that does not ask for more', () => {

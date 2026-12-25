@@ -562,6 +562,34 @@ describe('scope', () => {
     },
   );
 
+  test(
+    'a process of a job started inside another job is found for either job',
+    { skip: needsProc },
+    async () => {
+      const line = 'ckit-mg-test-outer,ckit-mg-test-mid,ckit-mg-test-inner';
+      const child = spawn('sleep', ['30'], {
+        env: {
+          ...process.env,
+          CLAUDE_KIT_GUARD_UNIT: 'ckit-mg-test-inner',
+          CLAUDE_KIT_GUARD_CHAIN: line,
+        },
+        stdio: 'ignore',
+      });
+      await new Promise((resolve) => child.on('spawn', resolve));
+      try {
+        assert.equal(scope.guardUnitOf(child.pid), 'ckit-mg-test-inner');
+        for (const unit of line.split(','))
+          assert.ok(scope.escapedProcesses(`${unit}.scope`).includes(child.pid), unit);
+        // A job is named whole: one whose name only begins like it is another job.
+        assert.ok(!scope.escapedProcesses('ckit-mg-test-out').includes(child.pid));
+        assert.ok(!scope.escapedProcesses('ckit-mg-test-inner-2').includes(child.pid));
+      } finally {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.on('exit', resolve));
+      }
+    },
+  );
+
   test('isAvailable is off when disabled', () => assert.equal(scope.isAvailable(), false));
 });
 
@@ -617,11 +645,17 @@ describe('guard run', () => {
     fs.writeFileSync(file, JSON.stringify({ memoryGuard }));
     return file;
   };
+  // The numbers alone decide on the machine these tests describe. On one that gives a verdict
+  // of its own (macOS) a job that is alone starts whatever the numbers say.
+  const meminfo = path.join(state, 'machine.meminfo');
+  fs.writeFileSync(meminfo, 'MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n');
   const envFor = (config, session) => ({
     ...process.env,
     CLAUDE_KIT_ROOT: state,
     CLAUDE_KIT_CONFIG_DIR: path.join(state, 'config'),
     CLAUDE_KIT_CONFIG: config,
+    CLAUDE_KIT_MEMINFO: meminfo,
+    CLAUDE_KIT_PRESSURE: '',
     ...(session ? { CLAUDE_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: session } : {}),
   });
   const ckitAs = (session, config, ...args) => {

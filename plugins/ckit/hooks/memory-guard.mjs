@@ -11,7 +11,14 @@ import {
 } from '../src/lib/heavy.mjs';
 import { guardJobs, stopJobs } from '../src/lib/jobs.mjs';
 import { sharedKill } from '../src/lib/kills.mjs';
-import { floorOf, formatMB, readMemory, sessionTag, swapText } from '../src/lib/memory.mjs';
+import {
+  floorOf,
+  formatMB,
+  readMemory,
+  readPressure,
+  sessionTag,
+  swapText,
+} from '../src/lib/memory.mjs';
 import { packageScripts } from '../src/lib/policy.mjs';
 import { packageDirOf, ROOT } from '../src/lib/root.mjs';
 import { isAvailable } from '../src/lib/scope.mjs';
@@ -103,10 +110,14 @@ function postToolUse(event, command, session8, floorMB) {
   if (event === 'PostToolUseFailure' || GUARDED.test(command))
     notes.push(...stopScopes((scope) => scope.session8 === session8 && !scope.runnerAlive));
   const mem = readMemory();
-  if (mem.availableMB != null && mem.availableMB < floorMB)
-    notes.push(
-      `only ${formatMB(mem.availableMB)} available; run \`${GUARD_COMMAND} release\` or wait before the next heavy job`,
-    );
+  if (mem.availableMB != null && mem.availableMB < floorMB) {
+    // A system that calls its own memory normal (macOS) still starts a job: nothing to wait for.
+    const { level } = readPressure();
+    if (level !== 'normal')
+      notes.push(
+        `only ${formatMB(mem.availableMB)} available${level ? ` and the system reports memory pressure (${level})` : ''}; run \`${GUARD_COMMAND} release\` or wait before the next heavy job`,
+      );
+  }
   if (notes.length) context(event, `memory-guard: ${notes.join('; ')}`);
 }
 

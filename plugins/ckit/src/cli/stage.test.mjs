@@ -81,14 +81,36 @@ beforeEach(() => {
   git('clean', '-fdq');
 });
 
-const ckit = (session, ...args) => {
-  const env = { ...process.env, CLAUDE_SESSION_ID: session ?? '' };
+const stageIn = (env, ...args) => {
   const run = spawnSync(process.execPath, [bin, 'stage', ...args], {
     cwd: root,
     env,
     encoding: 'utf8',
   });
   return { code: run.status, out: run.stdout, err: run.stderr };
+};
+const ckit = (session, ...args) =>
+  stageIn({ ...process.env, CLAUDE_SESSION_ID: session ?? '' }, ...args);
+// A machine with the guard on and too little memory for the compiler, described to the guard
+// by a file. What a scope around this test file sets is left out, or no guard would start.
+const small = path.join(base, 'small');
+fs.mkdirSync(small);
+fs.writeFileSync(path.join(small, 'meminfo'), 'MemTotal: 8388608 kB\nMemAvailable: 512000 kB\n');
+fs.writeFileSync(
+  path.join(small, 'config.json'),
+  JSON.stringify({ memoryGuard: { enabled: 'auto', hopelessWaitSeconds: 1 } }),
+);
+const onSmallMachine = (session, ...args) => {
+  const env = {
+    ...process.env,
+    CLAUDE_SESSION_ID: session,
+    CLAUDE_KIT_CONFIG: path.join(small, 'config.json'),
+    CLAUDE_KIT_MEMINFO: path.join(small, 'meminfo'),
+    CLAUDE_KIT_NO_SYSTEMD: '1',
+  };
+  for (const name of ['GUARD_UNIT', 'GUARD_LABEL', 'MEMORY_GUARD', 'PRESSURE'])
+    delete env[`CLAUDE_KIT_${name}`];
+  return stageIn(env, ...args);
 };
 // One Edit or Write of a session, with the session guard before and after it as Claude Code
 // runs it.
@@ -221,6 +243,40 @@ describe('ckit stage', () => {
         '[skip] staged: the index holds these files as the working tree has them; `ckit verify` covers that\n',
       ],
     );
+  });
+
+  test('where the memory guard has no room for the compiler, the types get a warning and the rest is checked', () => {
+    bothAtWork();
+    const mine = onSmallMachine(A);
+    assert.equal(mine.code, 0, mine.out + mine.err);
+    assert.match(
+      mine.err,
+      /^memory-guard: gave up after \d+s: needs 1\.5G, free for jobs -1\.5G, and no running job/m,
+    );
+    assert.match(
+      mine.out,
+      /\n\[warn\] staged types: not checked: the memory guard had no room for the compiler, as its lines above say; `ckit stage --check` checks again once `ckit guard status` shows room\n/,
+    );
+    assert.match(mine.out, /\n\[ok\] staged imports: 2 file\(s\)\n/);
+    assert.match(mine.out, /\nnext: git commit -m "…" /);
+    assert.doesNotMatch(mine.out, /The commit would not stand|\[FAIL\]/);
+    assert.equal(onSmallMachine(A, '--check').code, 0);
+  });
+
+  test('without the compiler an import of a file that stays behind still fails the check', () => {
+    write(A, 'src/app.ts', "import { help } from './helper';\nexport const app: number = help;\n");
+    write(B, 'src/helper.ts', 'export const help = 1;\n');
+    const mine = onSmallMachine(A);
+    assert.equal(mine.code, 1, mine.out + mine.err);
+    assert.match(mine.out, /\n\[warn\] staged types: not checked: the memory guard had no room /);
+    assert.match(
+      mine.out,
+      /\n\[FAIL\] staged imports: 1 import\(s\) of files that the commit would not hold\n {2}src\/app\.ts imports \.\/helper: src\/helper\.ts is not in the index \(not staged\)\n/,
+    );
+    assert.match(mine.out, /\nThe commit would not stand without changes that stay behind\./);
+    const again = onSmallMachine(A, '--check');
+    assert.equal(again.code, 1);
+    assert.match(again.out, /^\[FAIL\] staged imports: /m);
   });
 
   test('a file whose parts cannot be told apart is left out, with a way on', () => {

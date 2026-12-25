@@ -109,13 +109,21 @@ function report(id, { whole, part, left, none, stray, dryRun }, call) {
 // The compiler runs under the memory guard; without TypeScript files the check is a few reads.
 async function check(argv, sessionId, staged = null) {
   const { checkStaged, stagedState } = await import('../verify/staged.mjs');
-  const state = stagedState();
+  let state = stagedState();
   const heavy = state && !state.same && (staged ?? state.staged).some((rel) => HEAVY.test(rel));
+  let withoutCompiler = null;
   if (heavy) {
     const guarded = rerunUnderGuard('stage', argv, { label: 'typecheck', sessionId });
-    if (guarded !== null) return guarded === 0;
+    // 0 and 1 are the answer of the check, which printed its sections inside the scope.
+    if (guarded === 0 || guarded === 1) return guarded === 0;
+    // With any other code the compiler never came to an end: the rest is checked without it,
+    // on the index as it is now, because the guard may have waited for minutes.
+    if (guarded !== null) {
+      withoutCompiler = await uncompiled(guarded);
+      state = stagedState();
+    }
   }
-  const sections = await checkStaged(state);
+  const sections = await checkStaged(state, { withoutCompiler });
   if (!sections.length) console.log('[skip] staged: nothing is staged');
   // What the commit will ask the user about is said here, while it is still easy to take out.
   const { stagedLeaks } = await import('../lib/leak-scan.mjs');
@@ -127,4 +135,12 @@ async function check(argv, sessionId, staged = null) {
     if (items.length > MAX_ITEMS) console.log(`  ... and ${items.length - MAX_ITEMS} more`);
   }
   return !sections.some((section) => section.status === 'FAIL');
+}
+
+// Exit 75 is the guard's own: it found no room for the job, or stopped it to spare the machine.
+async function uncompiled(code) {
+  const { EX_TEMPFAIL } = await import('./guard-ending.mjs');
+  return code === EX_TEMPFAIL
+    ? 'the memory guard had no room for the compiler, as its lines above say; `ckit stage --check` checks again once `ckit guard status` shows room'
+    : `the run of the compiler ended early with exit ${code}, as the lines above say`;
 }

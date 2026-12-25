@@ -110,6 +110,8 @@ export function plainJobs({
       runner: note.runner,
       repo: note.repo ?? '',
       born: note.born ?? null,
+      // The jobs this one was started in: it is stopped when one of them ends.
+      around: Array.isArray(note.around) ? note.around : [],
       group: leaderAlive ? note.group : 0,
       pids,
       ageS: Math.max(0, Math.round((now - (Number(note.startedAt) || now)) / 1000)),
@@ -118,6 +120,13 @@ export function plainJobs({
     });
   }
   return jobs;
+}
+
+// The jobs that were started inside `unit` and end with it. The notes are read first: only one
+// that names the unit is worth the look at the processes that `plainJobs` takes.
+export function partsOf(unit) {
+  const names = (note) => Array.isArray(note.around) && note.around.includes(unit);
+  return readNotes().some(names) ? plainJobs().filter(names) : [];
 }
 
 // Runners are told to end together, so that several jobs take no longer to stop than one.

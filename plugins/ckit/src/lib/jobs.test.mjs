@@ -53,6 +53,7 @@ describe('job notes', () => {
         runner: 4242,
         repo: 'app',
         born: 'runner-start',
+        around: [],
         group: 4300,
         pids: [4300, 4301],
         ageS: 90,
@@ -122,6 +123,34 @@ describe('job notes', () => {
     );
     await exitOf(leader);
     assert.deepEqual(scope.living([leader.pid, child]), []);
+    assert.deepEqual(noted(), []);
+  });
+
+  test('the jobs started inside a job are found by its name and stopped with it', async () => {
+    const leader = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+    await new Promise((resolve) => leader.on('spawn', resolve));
+    const inner = {
+      ...{ ...NOTE, unit: 'plain-4250', runner: 4250 },
+      ...{ group: leader.pid, groupBorn: scope.startTicks(leader.pid) },
+    };
+    jobs.noteJob({ ...inner, around: ['plain-4100', 'plain-4242'] });
+    assert.deepEqual(
+      jobs.partsOf('plain-4242').map((job) => [job.unit, job.around, job.group]),
+      [['plain-4250', ['plain-4100', 'plain-4242'], leader.pid]],
+    );
+    assert.equal(jobs.partsOf('plain-4100').length, 1);
+    // A job is named whole, and a note of an older ckit names no job around it.
+    assert.deepEqual(jobs.partsOf('plain-42'), []);
+    jobs.noteJob(inner);
+    assert.deepEqual(jobs.partsOf('plain-4242'), []);
+    jobs.noteJob({ ...inner, around: 'plain-4242' });
+    assert.deepEqual(jobs.partsOf('plain-4242'), []);
+    jobs.noteJob({ ...inner, around: ['plain-4242'] });
+    assert.deepEqual(
+      jobs.stopJobs(jobs.partsOf('plain-4242')).map((stopped) => stopped.killed),
+      [1],
+    );
+    await exitOf(leader);
     assert.deepEqual(noted(), []);
   });
 

@@ -152,6 +152,42 @@ describe('order of waiting jobs', () => {
       assert.deepEqual(fs.readdirSync(dir), []);
     });
   }
+
+  test('a waiting job names the jobs it was started in, and the others read them', async () => {
+    const line = queue.openQueue(false);
+    const dir = path.join(process.env.CLAUDE_KIT_STATE_DIR, 'memory-guard', 'waiting');
+    line.note({ needMB: 1000, label: 'typecheck', around: ['plain-1', 'plain-2'] });
+    const mine = JSON.parse(fs.readFileSync(path.join(dir, `${process.pid}.json`), 'utf8'));
+    assert.deepEqual(mine.around, ['plain-1', 'plain-2']);
+    // The jobs it runs in itself are nothing it has to be told of.
+    assert.deepEqual(line.hosts(), []);
+    const other = await sleeper();
+    const file = path.join(dir, `${other.pid}.json`);
+    const entry = (more) => {
+      const waiter = {
+        born: startTicks(other.pid),
+        needMB: 500,
+        label: 'build',
+        since: Date.now(),
+      };
+      fs.writeFileSync(file, JSON.stringify({ ...waiter, ...more }));
+    };
+    entry({ around: ['plain-7', 'plain-8'] });
+    assert.deepEqual(line.hosts(), ['plain-7', 'plain-8']);
+    // A waiting job of an older ckit names none, and neither does an entry that is no list.
+    entry({});
+    assert.deepEqual(line.hosts(), []);
+    entry({ around: 'plain-7' });
+    assert.deepEqual(line.hosts(), []);
+    other.kill('SIGKILL');
+    await new Promise((resolve) => other.on('exit', resolve));
+    // A job that is gone waits for nothing: the job it ran in is waited for again.
+    entry({ around: ['plain-7'] });
+    assert.deepEqual(line.hosts(), []);
+    line.leave();
+    fs.rmSync(file, { force: true });
+    assert.deepEqual(fs.readdirSync(dir), []);
+  });
 });
 
 describe('mark of a stopped job', () => {

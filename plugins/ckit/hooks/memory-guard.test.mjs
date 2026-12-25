@@ -280,6 +280,26 @@ describe('memory-guard hook', () => {
     assert.deepEqual([stopped.status, stopped.stdout], [0, '']);
   });
 
+  test('after a command it says that memory is short, unless the system itself calls it normal', () => {
+    const [meminfo, pressure] = ['meminfo', 'pressure'].map((name) => path.join(root, name));
+    fs.writeFileSync(meminfo, 'MemTotal: 7340032 kB\nMemAvailable: 1536000 kB\n');
+    const note = (level) => {
+      if (level) fs.writeFileSync(pressure, `level ${level}\n`);
+      const machine = { CLAUDE_KIT_MEMINFO: meminfo, CLAUDE_KIT_PRESSURE: level ? pressure : '' };
+      const { json } = runHook(bash('PostToolUse', 'ls'), machine);
+      return json?.hookSpecificOutput.additionalContext ?? null;
+    };
+    assert.equal(
+      note(null),
+      'memory-guard: only 1.5G available; run `ckit guard release` or wait before the next heavy job',
+    );
+    assert.equal(note('normal'), null);
+    assert.equal(
+      note('warning'),
+      'memory-guard: only 1.5G available and the system reports memory pressure (warning); run `ckit guard release` or wait before the next heavy job',
+    );
+  });
+
   test('prints a status line at session start', () => {
     const { stdout } = runHook({ hook_event_name: 'SessionStart', session_id: session });
     assert.match(stdout, /^memory-guard: available \S+ of \S+ · swap (used|sized)/);

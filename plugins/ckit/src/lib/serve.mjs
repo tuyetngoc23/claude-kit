@@ -23,7 +23,7 @@ const SCRIPT_RUNNERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 const ASSIGNMENT = /^[A-Za-z_]\w*=/;
 const LOCK_GRACE_MS = 5000;
 const LOCK_POLL_MS = 200;
-const GUARD_ENV = ['CLAUDE_KIT_GUARD_UNIT', 'CLAUDE_KIT_GUARD_LABEL'];
+const GUARD_ENV = ['CLAUDE_KIT_GUARD_UNIT', 'CLAUDE_KIT_GUARD_CHAIN', 'CLAUDE_KIT_GUARD_LABEL'];
 const SESSION_ENV = ['CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID'];
 
 const hash = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);

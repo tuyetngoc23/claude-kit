@@ -46,12 +46,18 @@ export function blockedSample(label, grantMB) {
   return Math.max(grantMB + STEP_MB, (BUDGETS[label] ?? BUDGETS.default).reserve);
 }
 
-// The waiting job an unused long-running job makes way for, or null. `waiters` carry { label,
-// hopeless, since }.
-export function yieldsTo({ idleSeconds, waiters, now }) {
+// The waiting job an unused long-running job `unit` makes way for, or null. `waiters` carry
+// { label, hopeless, turn, since, around }; one that waits for its turn starts without that memory.
+export function yieldsTo({ idleSeconds, waiters, now, unit = null }) {
   if (!(idleSeconds >= YIELD_IDLE_S)) return null;
+  // A job started inside this one would end with it: stopping for it frees nothing it can use.
+  const own = (job) => unit != null && (job.around ?? []).includes(unit);
   const waiting = (job) =>
-    isBatch(job.label) && !job.hopeless && now - job.since >= YIELD_WAITED_MS;
+    isBatch(job.label) &&
+    !job.hopeless &&
+    !job.turn &&
+    !own(job) &&
+    now - job.since >= YIELD_WAITED_MS;
   return waiters.find(waiting) ?? null;
 }
 
@@ -194,7 +200,33 @@ export function givesBack(running) {
   return running.reduce((sum, job) => sum + later(job), 0);
 }
 
-// `aheadMB` is what the jobs that have waited longer need: they are served first.
+// The jobs a process was started in, the outermost first. A runner names its own job in the
+// first variable and the whole line in the second, which a runner of an older ckit does not set.
+export function enclosing(env = process.env) {
+  const unit = env.CLAUDE_KIT_GUARD_UNIT;
+  if (!unit) return [];
+  const chain = (env.CLAUDE_KIT_GUARD_CHAIN ?? '').split(',').filter(Boolean);
+  return chain.at(-1) === unit ? chain : [unit];
+}
+
+// `inside` are the jobs of `around` that still run, the nearest last: a job is a part of those
+// it runs in, which wait for it and cannot end before it. `others` are the jobs it waits for.
+export function family(running, around = [], hosts = []) {
+  // systemd lists a job by the name of its scope, which a job is told without the `.scope`.
+  const bare = (unit) => String(unit ?? '').replace(/\.scope$/, '');
+  const named = (unit) => unit && running.find((job) => bare(job.unit) === unit);
+  const inside = [around].flat().map(bare).map(named).filter(Boolean);
+  if (!inside.length) return { inside, hosting: [], others: running };
+  // `hosts` are the jobs in which a waiting job was started. To a job of another line they are
+  // no job to wait for: they end after their own part, which may itself wait for this line.
+  const waitedIn = new Set([hosts].flat().map(bare).filter(Boolean));
+  const outside = running.filter((job) => !inside.includes(job));
+  const hosting = outside.filter((job) => waitedIn.has(bare(job.unit)));
+  return { inside, hosting, others: outside.filter((job) => !hosting.includes(job)) };
+}
+
+// `aheadMB` is what the jobs that have waited longer need: they are served first. `around` are
+// the units of the jobs this one was started in, `hosts` those a waiting job was started in.
 export function admission({
   availableMB,
   full10 = null,
@@ -204,9 +236,15 @@ export function admission({
   floorMB = FLOOR_MB,
   creditMB = 0,
   aheadMB = 0,
+  around = [],
+  hosts = [],
 }) {
+  // What the jobs around this one hold back is not held against it, and it does not wait behind
+  // the jobs that wait: either would have it wait for the very jobs that wait for it.
+  const { inside, others } = family(running, around, hosts);
+  const ahead = inside.length ? 0 : aheadMB;
   // An unreadable amount holds nothing back: the guard queues only on what it could measure.
-  const freeForJobsMB = freeForJobs({ availableMB, creditMB, floorMB, running });
+  const freeForJobsMB = freeForJobs({ availableMB, creditMB, floorMB, running: others });
   const stalls = full10 != null && full10 >= PSI_FULL_LIMIT ? `full avg10 ${full10}%` : null;
   // Where the system gives its own verdict (macOS), no job starts while that is critical.
   const pressure = level === 'critical' ? 'the system reports it as critical' : stalls;
@@ -218,16 +256,34 @@ export function admission({
       freeForJobsMB,
       reason: `memory pressure (${pressure})`,
     };
-  if (freeForJobsMB !== null && freeForJobsMB - aheadMB < needMB)
+  if (freeForJobsMB !== null && freeForJobsMB - ahead < needMB) {
+    // A system that calls its own memory normal (macOS) has room the numbers do not show: there
+    // a job starts while no other does, long-running ones aside, and jobs take turns.
+    const alone = ahead <= 0 && !others.some((job) => !isLongRunning(job.label));
+    if (level === 'normal' && alone)
+      return { ok: true, kind: 'alone', hopeless: false, freeForJobsMB, reason: '' };
+    const part = inside.length ? ` as a part of ${inside.at(-1).label}` : '';
+    const kept =
+      ahead > 0 ? `, of which ${formatMB(ahead)} is kept for jobs that have waited longer` : '';
+    const warned = level === 'warning' ? ' (the system reports memory pressure: warning)' : '';
+    // Waiting helps only when the jobs that will end give back enough.
+    const short = freeForJobsMB + givesBack(others) < needMB;
+    // Under a normal verdict the job then waits for its turn: it starts once it is alone.
+    const turn = level === 'normal' && short;
     return {
       ok: false,
-      kind: 'memory',
-      // Waiting helps only when the jobs that will end give back enough.
-      hopeless: freeForJobsMB + givesBack(running) < needMB,
+      kind: turn ? 'turn' : 'memory',
+      hopeless: short && !turn,
       freeForJobsMB,
-      reason: `needs ${formatMB(needMB)}, free for jobs ${formatMB(freeForJobsMB)}${aheadMB > 0 ? `, of which ${formatMB(aheadMB)} is kept for jobs that have waited longer` : ''}`,
+      reason: `needs ${formatMB(needMB)}, free for jobs ${formatMB(freeForJobsMB)}${part}${kept}${turn ? '; waits for its turn' : warned}`,
     };
-  return { ok: true, kind: '', hopeless: false, freeForJobsMB, reason: '' };
+  }
+  // Worth a line at the start: counted like any other job, this one would have waited, for
+  // room ('inside') or only behind the jobs that have waited longer ('first').
+  const whole = inside.length ? freeForJobs({ availableMB, creditMB, floorMB, running }) : null;
+  const asPart = whole !== null && whole - aheadMB < needMB;
+  const kind = asPart ? (whole < needMB ? 'inside' : 'first') : '';
+  return { ok: true, kind, hopeless: false, freeForJobsMB, reason: '' };
 }
 
 // Asked for before the grant is reached, so that a job that grows evenly never meets the brake.
