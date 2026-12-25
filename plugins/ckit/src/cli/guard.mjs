@@ -78,8 +78,13 @@ function status() {
   console.log(
     `memory-guard: RAM ${formatMB(mem.totalMB)} · available ${formatMB(mem.availableMB)} · ${swapText(mem)} · ${pressureText(psi)}${scoped ? '' : ' · no systemd user manager: jobs run without a cgroup cap'}`,
   );
+  // Where the system gives a verdict (macOS), what is free is not all a job can start on.
+  const alone =
+    psi.level === 'normal'
+      ? ' · while the system reports its memory as normal, one job at a time starts whatever is free'
+      : '';
   console.log(
-    `budget: floor ${formatMB(floorMB)} · free for jobs ${formatMB(verdict.freeForJobsMB)}${creditMB > 0 ? `, ${formatMB(creditMB)} of it swap credit` : ''} · running ${running.length}${running.length ? `: ${holders(running)}` : ''}`,
+    `budget: floor ${formatMB(floorMB)} · free for jobs ${formatMB(verdict.freeForJobsMB)}${creditMB > 0 ? `, ${formatMB(creditMB)} of it swap credit` : ''} · running ${running.length}${running.length ? `: ${holders(running)}` : ''}${alone}`,
   );
   console.log(`waiting: ${waiting(scoped)}`);
   console.log(`peaks: ${peaks.length ? peaks.join(' · ') : 'none measured yet'}`);
@@ -95,11 +100,15 @@ function status() {
 function waiting(scoped, now = Date.now()) {
   const jobs = openQueue(scoped).waiters();
   if (!jobs.length) return 'none';
+  const why = (job) => {
+    if (job.hopeless) return ', no running job will give that much back';
+    return job.turn ? ', waits for its turn' : '';
+  };
   return jobs
     .sort((a, b) => a.since - b.since)
     .map(
       (job) =>
-        `${job.label} needs ${formatMB(job.needMB)} (${Math.round((now - job.since) / 1000)}s${job.hopeless ? ', no running job will give that much back' : ''})`,
+        `${job.label} needs ${formatMB(job.needMB)} (${Math.round((now - job.since) / 1000)}s${why(job)})`,
     )
     .join(', ');
 }

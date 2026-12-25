@@ -118,12 +118,12 @@ export function openQueue(scoped) {
   return {
     waiters,
     // Written on every look, so a job that cannot be helped by waiting stops holding others back.
-    note({ needMB, label, hopeless = false }) {
+    note({ needMB, label, hopeless = false, turn = false }) {
       since ??= Date.now();
       try {
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
         const tmp = `${mine}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify({ born, needMB, label, hopeless, since }));
+        fs.writeFileSync(tmp, JSON.stringify({ born, needMB, label, hopeless, turn, since }));
         fs.renameSync(tmp, mine);
       } catch {
         // Without its file a job is simply not waited for.

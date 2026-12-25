@@ -271,6 +271,80 @@ describe('admission', () => {
     assert.equal(admission({ availableMB: 9000, needMB: 100, level: 'warning' }).ok, true);
     assert.equal(admission({ availableMB: null, needMB: 100, level: 'normal' }).ok, true);
   });
+
+  // A Mac with 7 GB: about 3 G can be handed out, and 1 G of that is left above the floor.
+  const small = { availableMB: 3072, needMB: 1536 };
+
+  test('where the system calls its memory normal, a job that is alone starts above what is free', () => {
+    assert.deepEqual(admission({ ...small, level: 'normal' }), {
+      ok: true,
+      kind: 'alone',
+      hopeless: false,
+      freeForJobsMB: 1024,
+      reason: '',
+    });
+    // Jobs that stay up do not count: with them counted, no test would run beside a dev server.
+    const up = [{ label: 'serve', plain: true, reserveMB: 2048, currentMB: 900, ageS: 900 }];
+    assert.equal(admission({ ...small, level: 'normal', running: up }).kind, 'alone');
+    // What fits by the numbers needs no verdict.
+    assert.equal(admission({ availableMB: 9000, needMB: 1536, level: 'normal' }).kind, '');
+  });
+
+  test('there a job that is not alone waits for its turn, and is not given up on', () => {
+    const tests = [
+      { label: 'tests', unit: 'u-tests', plain: true, reserveMB: 2560, currentMB: 400, ageS: 20 },
+    ];
+    const beside = admission({ ...small, level: 'normal', running: tests });
+    assert.deepEqual([beside.ok, beside.kind, beside.hopeless], [false, 'turn', false]);
+    assert.equal(beside.reason, 'needs 1.5G, free for jobs -1.1G; waits for its turn');
+    const behind = admission({ ...small, level: 'normal', aheadMB: 1536 });
+    assert.deepEqual([behind.ok, behind.kind, behind.hopeless], [false, 'turn', false]);
+    assert.match(
+      behind.reason,
+      /of which 1\.5G is kept for jobs that have waited longer; waits for its turn$/,
+    );
+    // An unused dev server stops for a job that waits for memory, not for one that waits its turn.
+    const waiter = { label: 'tests', hopeless: false, since: 0 };
+    assert.equal(yieldsTo({ idleSeconds: 70, waiters: [waiter], now: 20_000 }), waiter);
+    assert.equal(
+      yieldsTo({ idleSeconds: 70, waiters: [{ ...waiter, turn: true }], now: 20_000 }),
+      null,
+    );
+    // The job this one was started in waits for it: no turn comes, so it is given up on as before.
+    const inside = admission({ ...small, level: 'normal', running: tests, around: 'u-tests' });
+    assert.deepEqual([inside.kind, inside.hopeless], ['memory', true]);
+    assert.equal(inside.reason, 'needs 1.5G, free for jobs -1.1G');
+    const left = admission({ ...small, level: 'normal', running: tests, around: 'gone' });
+    assert.equal(left.kind, 'turn');
+  });
+
+  test('there a job that the numbers will serve waits for memory, as anywhere', () => {
+    const busy = { label: 'tests', plain: true, reserveMB: 2560, currentMB: 2400, ageS: 20 };
+    const server = { label: 'serve', plain: true, managed: true, reserveMB: 2048, currentMB: 1800 };
+    const roomy = { availableMB: 4500, needMB: 3072, running: [busy, { ...server, ageS: 900 }] };
+    const waits = admission({ ...roomy, level: 'normal' });
+    // An unused server still makes way for it: with that memory it runs beside the tests.
+    assert.deepEqual(waits, admission(roomy));
+    assert.deepEqual(
+      [waits.kind, waits.hopeless, waits.reason],
+      ['memory', false, 'needs 3.0G, free for jobs 2.0G'],
+    );
+  });
+
+  test('a warning, or a system without a verdict, leaves the numbers to decide', () => {
+    const warned = admission({ ...small, level: 'warning' });
+    assert.deepEqual([warned.ok, warned.kind, warned.hopeless], [false, 'memory', true]);
+    assert.equal(
+      warned.reason,
+      'needs 1.5G, free for jobs 1.0G (the system reports memory pressure: warning)',
+    );
+    const silent = admission(small);
+    assert.deepEqual(
+      [silent.ok, silent.hopeless, silent.reason],
+      [false, true, 'needs 1.5G, free for jobs 1.0G'],
+    );
+    assert.equal(admission({ ...small, level: 'critical' }).kind, 'pressure');
+  });
 });
 
 describe('a grant that follows the job', () => {

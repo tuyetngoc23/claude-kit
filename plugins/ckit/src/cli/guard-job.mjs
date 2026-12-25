@@ -315,7 +315,11 @@ async function waitForMemory(job, budget, queue, budgetMs) {
   for (;;) {
     const verdict = check(job, budget, queue);
     if (verdict.ok && acquireLock()) {
-      if (check(job, budget, queue).ok) return done(true);
+      const sure = check(job, budget, queue);
+      if (sure.ok) {
+        if (sure.kind === 'alone') console.log(aloneLine(job.label, budget.needMB, sure));
+        return done(true);
+      }
       releaseLock();
     }
     const reason = verdict.ok ? 'another guard is starting a job' : verdict.reason;
@@ -342,7 +346,12 @@ async function waitForMemory(job, budget, queue, budgetMs) {
     // The others see what this job waits for: those behind it keep its memory, an unused server
     // makes way for it.
     if (!verdict.ok)
-      queue.note({ needMB: budget.needMB, label: job.label, hopeless: verdict.hopeless });
+      queue.note({
+        needMB: budget.needMB,
+        label: job.label,
+        hopeless: verdict.hopeless,
+        turn: verdict.kind === 'turn',
+      });
     if (elapsed - lastProgress >= PROGRESS_MS) {
       console.log(`memory-guard: waiting for memory (${reason})${running}`);
       lastProgress = elapsed;
@@ -351,6 +360,11 @@ async function waitForMemory(job, budget, queue, budgetMs) {
     await sleep(Math.max(200, Math.min(verdict.ok ? LOCK_POLL_MS : WAIT_POLL_MS, left)));
   }
 }
+
+// Said at such a start, so that whoever reads the run sees why it began with less room than
+// it asked for.
+const aloneLine = (label, needMB, { freeForJobsMB, running }) =>
+  `memory-guard: ${label} starts on the system's verdict: it needs ${formatMB(needMB)} and the numbers leave ${formatMB(freeForJobsMB)} for jobs, but the system reports its memory as normal and ${running.length ? 'only jobs that stay up run beside it' : 'no other job runs'}`;
 
 // Summed per program: the sum counts shared pages more than once, which is fine for naming the
 // few programs worth closing.
@@ -383,6 +397,7 @@ function check(job, budget, queue) {
     floorMB: job.floorMB,
     creditMB,
     aheadMB: queue.aheadMB(),
+    around: process.env.CLAUDE_KIT_GUARD_UNIT || null,
   });
   return { ...verdict, running };
 }

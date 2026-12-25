@@ -47,11 +47,11 @@ export function blockedSample(label, grantMB) {
 }
 
 // The waiting job an unused long-running job makes way for, or null. `waiters` carry { label,
-// hopeless, since }.
+// hopeless, turn, since }; one that waits for its turn starts without that memory.
 export function yieldsTo({ idleSeconds, waiters, now }) {
   if (!(idleSeconds >= YIELD_IDLE_S)) return null;
   const waiting = (job) =>
-    isBatch(job.label) && !job.hopeless && now - job.since >= YIELD_WAITED_MS;
+    isBatch(job.label) && !job.hopeless && !job.turn && now - job.since >= YIELD_WAITED_MS;
   return waiters.find(waiting) ?? null;
 }
 
@@ -194,7 +194,8 @@ export function givesBack(running) {
   return running.reduce((sum, job) => sum + later(job), 0);
 }
 
-// `aheadMB` is what the jobs that have waited longer need: they are served first.
+// `aheadMB` is what the jobs that have waited longer need: they are served first. `around` is
+// the unit of the job this one was started in, if any.
 export function admission({
   availableMB,
   full10 = null,
@@ -204,6 +205,7 @@ export function admission({
   floorMB = FLOOR_MB,
   creditMB = 0,
   aheadMB = 0,
+  around = null,
 }) {
   // An unreadable amount holds nothing back: the guard queues only on what it could measure.
   const freeForJobsMB = freeForJobs({ availableMB, creditMB, floorMB, running });
@@ -218,15 +220,29 @@ export function admission({
       freeForJobsMB,
       reason: `memory pressure (${pressure})`,
     };
-  if (freeForJobsMB !== null && freeForJobsMB - aheadMB < needMB)
+  if (freeForJobsMB !== null && freeForJobsMB - aheadMB < needMB) {
+    // A system that calls its own memory normal (macOS) has room the numbers do not show: there
+    // a job starts while no other does, long-running ones aside, and jobs take turns.
+    const alone = aheadMB <= 0 && !running.some((job) => !isLongRunning(job.label));
+    if (level === 'normal' && alone)
+      return { ok: true, kind: 'alone', hopeless: false, freeForJobsMB, reason: '' };
+    const kept =
+      aheadMB > 0 ? `, of which ${formatMB(aheadMB)} is kept for jobs that have waited longer` : '';
+    const warned = level === 'warning' ? ' (the system reports memory pressure: warning)' : '';
+    // Waiting helps only when the jobs that will end give back enough.
+    const short = freeForJobsMB + givesBack(running) < needMB;
+    // Under a normal verdict the job then waits for its turn: it starts once it is alone.
+    // Not inside a job that runs, which waits for this one and would never end first.
+    const nested = around != null && running.some((job) => job.unit === around);
+    const turn = level === 'normal' && short && !nested;
     return {
       ok: false,
-      kind: 'memory',
-      // Waiting helps only when the jobs that will end give back enough.
-      hopeless: freeForJobsMB + givesBack(running) < needMB,
+      kind: turn ? 'turn' : 'memory',
+      hopeless: short && !turn,
       freeForJobsMB,
-      reason: `needs ${formatMB(needMB)}, free for jobs ${formatMB(freeForJobsMB)}${aheadMB > 0 ? `, of which ${formatMB(aheadMB)} is kept for jobs that have waited longer` : ''}`,
+      reason: `needs ${formatMB(needMB)}, free for jobs ${formatMB(freeForJobsMB)}${kept}${turn ? '; waits for its turn' : warned}`,
     };
+  }
   return { ok: true, kind: '', hopeless: false, freeForJobsMB, reason: '' };
 }
 

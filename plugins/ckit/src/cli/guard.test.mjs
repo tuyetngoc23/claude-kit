@@ -617,11 +617,17 @@ describe('guard run', () => {
     fs.writeFileSync(file, JSON.stringify({ memoryGuard }));
     return file;
   };
+  // The numbers alone decide on the machine these tests describe. On one that gives a verdict
+  // of its own (macOS) a job that is alone starts whatever the numbers say.
+  const meminfo = path.join(state, 'machine.meminfo');
+  fs.writeFileSync(meminfo, 'MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n');
   const envFor = (config, session) => ({
     ...process.env,
     CLAUDE_KIT_ROOT: state,
     CLAUDE_KIT_CONFIG_DIR: path.join(state, 'config'),
     CLAUDE_KIT_CONFIG: config,
+    CLAUDE_KIT_MEMINFO: meminfo,
+    CLAUDE_KIT_PRESSURE: '',
     ...(session ? { CLAUDE_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: session } : {}),
   });
   const ckitAs = (session, config, ...args) => {

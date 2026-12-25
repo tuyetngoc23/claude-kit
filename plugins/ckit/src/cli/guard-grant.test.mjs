@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readMemory } from '../lib/memory.mjs';
+import { readMemory, readPressure } from '../lib/memory.mjs';
 
 const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ckit-grant-')));
 const bin = fileURLToPath(new URL('../../bin/ckit', import.meta.url));
@@ -22,8 +22,9 @@ after(() => {
   fs.rmSync(base, { recursive: true, force: true });
 });
 
-// A machine of its own: state, config, runtime directory and memory readings.
-function world(name, memoryGuard = {}) {
+// A machine of its own: state, config, runtime directory and memory readings. With `described`
+// off the readings are those of the machine the test runs on.
+function world(name, memoryGuard = {}, { described = true } = {}) {
   const dir = path.join(base, name);
   fs.mkdirSync(path.join(dir, 'run'), { recursive: true });
   const config = path.join(dir, 'config.json');
@@ -44,15 +45,16 @@ function world(name, memoryGuard = {}) {
     CLAUDE_SESSION_ID: '',
     CLAUDE_CODE_SESSION_ID: 'cccccccc-1111-2222',
   });
+  if (!described) for (const key of ['CLAUDE_KIT_MEMINFO', 'CLAUDE_KIT_PRESSURE']) delete env[key];
   const write = (file, text) => {
     fs.writeFileSync(`${file}.tmp`, text);
     fs.renameSync(`${file}.tmp`, file);
   };
   // `swap: false` is a machine whose swap cannot be read, as on macOS.
-  const setMemory = ({ availableMB, swapFreeMB = 0, swap = true }) => {
+  const setMemory = ({ availableMB, swapFreeMB = 0, swap = true, totalMB = 16000 }) => {
     const kb = (mb) => `${mb * 1024} kB`;
     const sized = swap ? `SwapTotal: ${kb(2000)}\nSwapFree: ${kb(swapFreeMB)}\n` : '';
-    write(meminfo, `MemTotal: ${kb(16000)}\nMemAvailable: ${kb(availableMB)}\n${sized}`);
+    write(meminfo, `MemTotal: ${kb(totalMB)}\nMemAvailable: ${kb(availableMB)}\n${sized}`);
   };
   const setVerdict = (level) => write(pressure, `level ${level}\n`);
   setMemory({ availableMB: 9000 });
@@ -109,6 +111,14 @@ function world(name, memoryGuard = {}) {
 
 // Lives long enough for the runner to measure it twice.
 const BRIEF = ['setTimeout(() => process.exit(Number(process.argv[2] ?? 0)), 2500);'];
+// Starts a guarded type-check from inside the job it runs in, and says how that one ended.
+const NESTED = [
+  "import { spawnSync } from 'node:child_process';",
+  'const [bin, job] = process.argv.slice(2);',
+  "const guarded = [bin, 'guard', 'run', '--label', 'typecheck', '--wait', '20', '--'];",
+  "const run = spawnSync(process.execPath, [...guarded, process.execPath, job], { stdio: 'inherit' });",
+  'console.log(`inner exit ${run.status}`);',
+];
 // Holds real memory the first time it runs; the second time it ends at once.
 const HEAVY_ONCE = [
   "import fs from 'node:fs';",
@@ -118,6 +128,40 @@ const HEAVY_ONCE = [
   'const held = Buffer.alloc(300 * 1048576, 1);',
   'setInterval(() => held[0], 1000);',
 ];
+// Runs until the file it is given exists, so a test decides when the job is over.
+const UNTIL_TOLD = [
+  "import fs from 'node:fs';",
+  'setInterval(() => fs.existsSync(process.argv[2]) && process.exit(0), 100);',
+];
+
+const MAC_COUNTERS = [
+  'Pages free',
+  'Pages active',
+  'Pages inactive',
+  'Pages speculative',
+  'Pages wired down',
+  'Pages purgeable',
+  'File-backed pages',
+  'Anonymous pages',
+  'Pages occupied by compressor',
+];
+// What a real Mac says about its memory, in MB, beside the verdict it gives on it.
+function macReadings() {
+  const text = spawnSync('vm_stat', { encoding: 'utf8' }).stdout ?? '';
+  const page = Number(/page size of (\d+) bytes/.exec(text)?.[1]) || 0;
+  const counted = (name) => {
+    const pages = new RegExp(`^${name}:\\s+(\\d+)\\.`, 'm').exec(text)?.[1];
+    const mb = pages == null ? '?' : Math.round((Number(pages) * page) / 1048576);
+    return `${name.replace(/^Pages /, '')} ${mb}M`;
+  };
+  const { totalMB, availableMB } = readMemory();
+  return [
+    `RAM ${totalMB}M`,
+    `available ${availableMB}M`,
+    `verdict ${readPressure().level}`,
+    ...MAC_COUNTERS.map(counted),
+  ].join(' · ');
+}
 
 describe('what a job asks for', () => {
   test('follows what its last runs used, per label and command', () => {
@@ -334,4 +378,121 @@ describe('a machine that gives its own verdict on memory, as macOS does', () => 
     assert.equal(SUMMARY.exec(run.stdout)?.[1], '137');
     assert.doesNotMatch(run.stdout, /runs once more|exceeded its cap/);
   });
+
+  // A Mac with 7 GB: about 3 G can be handed out, which leaves 1 G above the floor. No job of a
+  // default size fits into that, so the numbers alone would never let one start.
+  const smallMac = (name, verdict) => {
+    const machine = world(name, { hopelessWaitSeconds: 1 });
+    machine.setMemory({ totalMB: 7168, availableMB: 3072, swap: false });
+    machine.setVerdict(verdict);
+    return machine;
+  };
+  const typecheck = (machine, ...job) =>
+    machine.guard('run', '--label', 'typecheck', '--wait', '20', '--', process.execPath, ...job);
+
+  test('with little memory a job that is alone starts while the verdict is normal', () => {
+    const machine = smallMac('alone', 'normal');
+    const run = typecheck(machine, machine.script('light.mjs', BRIEF));
+    assert.equal(run.status, 0, `${run.stdout}${run.stderr}`);
+    assert.match(
+      run.stdout,
+      /^memory-guard: typecheck starts on the system's verdict: it needs 1\.5G and the numbers leave 1\.0G for jobs, but the system reports its memory as normal and no other job runs\nmemory-guard: typecheck started · holds back 1\.5G · /,
+    );
+    assert.match(
+      machine.guard('status').stdout,
+      /^budget: floor 2\.0G · free for jobs 1\.0G · running 0 · while the system reports its memory as normal, one job at a time starts whatever is free$/m,
+    );
+  });
+
+  test('with a warning the numbers decide, and the refusal names the verdict', () => {
+    const machine = smallMac('warned', 'warning');
+    const run = typecheck(machine, machine.script('light.mjs', BRIEF));
+    assert.equal(run.status, 75, `${run.stdout}${run.stderr}`);
+    assert.match(
+      run.stderr,
+      /gave up after \d+s: needs 1\.5G, free for jobs 1\.0G \(the system reports memory pressure: warning\), and no running job will give that much back/,
+    );
+    assert.doesNotMatch(run.stdout, /typecheck started/);
+    assert.doesNotMatch(machine.guard('status').stdout, /one job at a time/);
+  });
+
+  test('two jobs take turns there: the second waits for the first and is not given up on', async () => {
+    const machine = smallMac('turns', 'normal');
+    const job = machine.script('until-told.mjs', UNTIL_TOLD);
+    const over = path.join(machine.dir, 'over');
+    const first = machine.start('run', '--label', 'tests', '--', process.execPath, job, over);
+    await first.saw(/tests starts on the system's verdict[^\n]*\n[^\n]*tests started/);
+    const second = machine.start(
+      ...['run', '--label', 'typecheck', '--wait', '60', '--'],
+      ...[process.execPath, job, over],
+    );
+    await second.saw(
+      /waiting for memory \(needs 1\.5G, free for jobs -[\d.]+[MG]; waits for its turn\); running: tests /,
+    );
+    assert.match(
+      machine.guard('status').stdout,
+      /^waiting: typecheck needs 1\.5G \(\d+s, waits for its turn\)$/m,
+    );
+    // Longer than the guard takes to give up on a job that waiting cannot help.
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    fs.writeFileSync(over, '');
+    assert.deepEqual([await first.exit, await second.exit], [0, 0], second.out());
+    assert.match(second.out(), /typecheck starts on the system's verdict/);
+    assert.doesNotMatch(second.out(), /gave up/);
+  });
+
+  test('a job that stays up, as a dev server does, keeps no other job waiting there', async () => {
+    const machine = smallMac('beside-a-server', 'normal');
+    const job = machine.script('until-told.mjs', UNTIL_TOLD);
+    const over = path.join(machine.dir, 'over');
+    const server = machine.start('run', '--label', 'serve', '--', process.execPath, job, over);
+    await server.saw(/serve started/);
+    const run = typecheck(machine, machine.script('light.mjs', BRIEF));
+    fs.writeFileSync(over, '');
+    assert.equal(run.status, 0, `${run.stdout}${run.stderr}`);
+    assert.match(
+      run.stdout,
+      /typecheck starts on the system's verdict: [^\n]* and only jobs that stay up run beside it\n/,
+    );
+    assert.equal(await server.exit, 0);
+  });
+
+  test('a job started inside another job gets no turn there, and is given up on as before', () => {
+    const machine = smallMac('nested', 'normal');
+    const inner = machine.script('inner.mjs', NESTED);
+    const run = machine.guard(
+      ...['run', '--label', 'tests', '--wait', '20', '--'],
+      ...[process.execPath, inner, bin, machine.script('light.mjs', BRIEF)],
+    );
+    const out = `${run.stdout}${run.stderr}`;
+    assert.equal(run.status, 0, out);
+    assert.match(out, /^inner exit 75$/m);
+    assert.match(
+      out,
+      /gave up after \d+s: needs 1\.5G, free for jobs -[\d.]+[MG], and no running job will give that much back; running: tests /,
+    );
+    assert.doesNotMatch(out, /waits for its turn/);
+  });
+
+  // No Mac runs the suite but the macOS runners: this is the rule on a real one, and its line
+  // is the only measurement of one, the numbers beside the verdict the system gives on them.
+  test(
+    "on a real Mac a job that is alone starts, or the refusal names the system's verdict",
+    { skip: process.platform === 'darwin' ? false : 'needs macOS' },
+    (t) => {
+      const machine = world('real-mac', { hopelessWaitSeconds: 1 }, { described: false });
+      t.diagnostic(`mac readings: ${macReadings()}`);
+      const run = typecheck(machine, machine.script('light.mjs', BRIEF));
+      const out = `${run.stdout}${run.stderr}`;
+      t.diagnostic(`mac readings: the guard said: ${out.split('\n')[0]}`);
+      if (run.status === 0) assert.match(run.stdout, /typecheck started/);
+      else {
+        assert.equal(run.status, 75, out);
+        assert.match(
+          out,
+          /the system (reports it as critical|reports memory pressure: warning|reported critical memory pressure)/,
+        );
+      }
+    },
+  );
 });
