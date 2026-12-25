@@ -45,7 +45,7 @@ export function stagedState() {
 
 // One section per check and package: `{ name, status, detail, items }` with status ok, FAIL,
 // skip or warn. `sections` is empty when nothing is staged.
-export async function checkStaged(state = stagedState()) {
+export async function checkStaged(state = stagedState(), { withoutCompiler = null } = {}) {
   if (!state) return [{ name: 'staged', status: 'warn', detail: 'git did not answer', items: [] }];
   if (!state.staged.length) return [];
   if (state.same)
@@ -64,7 +64,7 @@ export async function checkStaged(state = stagedState()) {
   const sections = [];
   for (const [dir, group] of groups) {
     const scope = groups.length > 1 ? ` (${label(dir)})` : '';
-    const typed = await types(dir, group, base, state.overlay);
+    const typed = await types(dir, group, base, state.overlay, withoutCompiler);
     if (typed) sections.push({ name: `staged types${scope}`, ...typed });
     // The compiler follows imports itself; without it they are looked up in the index.
     const loose = group.filter(
@@ -75,10 +75,13 @@ export async function checkStaged(state = stagedState()) {
   return sections;
 }
 
-async function types(dir, group, base, overlay) {
+async function types(dir, group, base, overlay, withoutCompiler) {
   const adapter = detectAdapter(dir, base);
   const template = (rel) => adapter.name === 'angular' && rel.endsWith('.html');
   if (!group.some(({ rel }) => TYPED.test(rel) || template(rel))) return null;
+  // The caller could not run the compiler and says why: a warning, and the imports are looked up.
+  if (withoutCompiler)
+    return { status: 'warn', detail: `not checked: ${withoutCompiler}`, items: [] };
   const config = loadConfig({ adapterDefaults: adapter.defaults(dir, base) });
   let result;
   try {

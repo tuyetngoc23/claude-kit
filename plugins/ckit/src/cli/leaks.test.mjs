@@ -24,6 +24,9 @@ const env = {
   CLAUDE_KIT_CONFIG: '',
   CLAUDE_KIT_GIT_POLICY: '',
   CLAUDE_KIT_NO_SYSTEMD: '1',
+  // `ckit stage --check` type-checks in its own process here: on a machine with little free
+  // memory the guard would keep the compiler waiting, and the test with it.
+  CLAUDE_KIT_MEMORY_GUARD: 'off',
   CLAUDE_SESSION_ID: '',
 };
 function git(...args) {

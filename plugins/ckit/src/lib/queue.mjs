@@ -118,16 +118,23 @@ export function openQueue(scoped) {
   return {
     waiters,
     // Written on every look, so a job that cannot be helped by waiting stops holding others back.
-    note({ needMB, label, hopeless = false }) {
+    // `around` are the jobs the waiting job was started in: they end after it has run.
+    note({ needMB, label, hopeless = false, turn = false, around = [] }) {
       since ??= Date.now();
       try {
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
         const tmp = `${mine}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify({ born, needMB, label, hopeless, since }));
+        const entry = { born, needMB, label, hopeless, turn, since, around };
+        fs.writeFileSync(tmp, JSON.stringify(entry));
         fs.renameSync(tmp, mine);
       } catch {
         // Without its file a job is simply not waited for.
       }
+    },
+    // The running jobs another waiting job was started in.
+    hosts() {
+      const other = waiters().filter((entry) => entry.pid !== process.pid);
+      return other.flatMap((entry) => (Array.isArray(entry.around) ? entry.around : []));
     },
     leave() {
       since = null;

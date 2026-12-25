@@ -115,7 +115,9 @@ describe('ckit cache', () => {
     assert.match(report.out, /^ {2}MCP logs\s+\S+ {2}2 files · /m);
     assert.match(report.out, /^Conversations are your data: .* ckit never removes them\.$/m);
     assert.match(report.out, /^`ckit cache --all` also measures the package caches/m);
-    assert.equal(ckit(['status']).out, report.out);
+    // The free space of the disk moves between two runs with whatever else writes to it.
+    const steady = (out) => out.replace(/^Disk of the home directory: [^\n]*\n/, '');
+    assert.equal(steady(ckit(['status']).out), steady(report.out));
     assert.doesNotMatch(ckit(['--all']).out, /`ckit cache --all`/);
     const data = JSON.parse(ckit(['status', '--json']).out);
     assert.deepEqual(

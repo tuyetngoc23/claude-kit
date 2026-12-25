@@ -16,6 +16,7 @@ const REVIEW_ON_RELEASE = [
 ];
 const USER_MANAGER = /(^|\/)systemd --user\b/;
 const MARKER = 'CLAUDE_KIT_GUARD_UNIT=';
+const CHAIN_MARKER = 'CLAUDE_KIT_GUARD_CHAIN=';
 const PROFILE_FLAG = '--user-data-dir=';
 export const RUNNER_ARGS = /\bckit\b.*\bguard\s+run\b/;
 const SHOWN = ['Description', 'ControlGroup', 'ActiveState', 'ActiveEnterTimestampMonotonic'];
@@ -470,18 +471,29 @@ export function escapedProcesses(unit) {
   return procEntries()
     .filter((name) => /^\d+$/.test(name))
     .map(Number)
-    .filter((pid) => pid !== process.pid && guardUnitOf(pid) === bare);
+    .filter((pid) => pid !== process.pid && guardUnitsOf(pid).includes(bare));
 }
 
-export function guardUnitOf(pid) {
+export const guardUnitOf = (pid) => marked(environOf(pid), MARKER);
+
+// A process of a job started inside another job is one of that job too: when the outer job is
+// killed, the runner of the inner one dies with it and nobody else would end what it ran.
+function guardUnitsOf(pid) {
+  const items = environOf(pid);
+  const chain = marked(items, CHAIN_MARKER);
+  return [marked(items, MARKER), ...(chain ? chain.split(',') : [])].filter(Boolean);
+}
+
+function marked(items, marker) {
+  const entry = items.find((item) => item.startsWith(marker));
+  return entry ? entry.slice(marker.length) : null;
+}
+
+function environOf(pid) {
   try {
-    const entry = fs
-      .readFileSync(`${PROC}/${pid}/environ`, 'latin1')
-      .split('\0')
-      .find((item) => item.startsWith(MARKER));
-    return entry ? entry.slice(MARKER.length) : null;
+    return fs.readFileSync(`${PROC}/${pid}/environ`, 'latin1').split('\0');
   } catch {
-    return null;
+    return [];
   }
 }
 
