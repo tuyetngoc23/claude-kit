@@ -269,7 +269,7 @@ describe('the note that the user was asked', () => {
   test('no note for another text, a quoted question or a changed list', () => {
     plan();
     const question = ask();
-    assert.equal(call.noteAsked('model preset: this writes settings', null, NOW), false);
+    assert.equal(call.noteAsked('herdr profile: this writes settings', null, NOW), false);
     assert.equal(call.noteAsked(`git: the message says "${question}"`, null, NOW), false);
     assert.equal(call.noteAsked(question.replace('3 leftover', '1 leftover'), null, NOW), false);
     assert.equal(call.noteAsked(question.slice(0, 80), null, NOW), false);

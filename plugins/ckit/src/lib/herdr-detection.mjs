@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { SettingsError } from './claude-settings.mjs';
 import { write } from './herdr-agy.mjs';
 import {
   detectionBehind,
@@ -12,7 +13,6 @@ import {
   RULES_DIR,
   saveState,
 } from './herdr-profile.mjs';
-import { SettingsError } from './model-presets.mjs';
 import { shortHash } from './root.mjs';
 
 const AGENT = 'agy';

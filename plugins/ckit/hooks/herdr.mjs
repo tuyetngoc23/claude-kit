@@ -75,6 +75,11 @@ async function handle(herdr, input) {
     // herdr counts "waiting for background agents" as working, so that state says why as well.
     if (text) label('bg', text, ['idle', 'done', 'working']);
     else clear('bg');
+  } else if (event === 'Interrupt') {
+    // No Stop follows an interrupt: what the turn waited for is gone, a dialog or its place in
+    // the queue. What still runs in the background is not told with this event.
+    clear('ask');
+    clear('queue');
   }
 }
 

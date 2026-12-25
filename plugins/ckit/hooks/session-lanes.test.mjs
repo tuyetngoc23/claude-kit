@@ -845,6 +845,20 @@ describe('side by side: commands at the same time, and commands the user is aske
     assert.equal(fs.existsSync(watchFile('toolu_no_2')), false);
   });
 
+  test('the watch of a command the user stopped goes with the interrupt, which ends the turn', async () => {
+    const { a, b } = await pair();
+    change(a, 'src/a.ts');
+    const ran = await call(b, bash(b, 'python3 tools/gen.py', { tool_use_id: 'toolu_esc_1' }));
+    assert.equal(denied(ran), false);
+    assert.ok(fs.existsSync(watchFile('toolu_esc_1')));
+    assert.equal(ticketOf(b).data.closed, undefined);
+    // Claude Code reports no end of a call that was stopped, and runs no Stop hook either.
+    const interrupt = { hook_event_name: 'Interrupt', source: 'user', reason: 'stop' };
+    assert.equal((await call(b, stop(b, interrupt))).out, null);
+    assert.equal(fs.existsSync(watchFile('toolu_esc_1')), false);
+    assert.equal(typeof ticketOf(b).data.closed, 'number');
+  });
+
   test('the sessions beside a command that changed the branch on the yes of the user are told', async () => {
     const { a, b } = await pair();
     const command = 'git switch -c feat/side';

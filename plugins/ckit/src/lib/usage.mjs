@@ -4,24 +4,52 @@ import { SYNTHETIC } from './transcript.mjs';
 
 // USD per million tokens: input, output, cache read, cache write kept 5 minutes and 1 hour.
 // List prices, to compare models and periods: a subscription is not billed by them.
-const PRICES = [
-  ['claude-fable-5-2', [8, 40, 0.2, 10, 16]],
-  ['claude-fable-5-1', [10, 50, 0.25, 12.5, 20]],
-  ['claude-opus-5-5', [4, 20, 0.2, 5, 8]],
-  ['claude-sonnet-5-5', [2, 10, 0.1, 2.5, 4]],
+const FABLE_5_2 = [8, 40, 0.2, 10, 16];
+const FABLE_5_1 = [10, 50, 0.25, 12.5, 20];
+const FABLE_5 = [10, 50, 1, 12.5, 20];
+const OPUS_5_5 = [4, 20, 0.2, 5, 8];
+const OPUS_4_5 = [5, 25, 0.5, 6.25, 10];
+const OPUS_4 = [15, 75, 1.5, 18.75, 30];
+const SONNET_5_5 = [2, 10, 0.1, 2.5, 4];
+// Each version has a row of its own: a newer one may cost less than the one its name begins with.
+const PRICES = new Map([
+  ['claude-fable-5-2', FABLE_5_2],
+  ['claude-mythos-5-2', FABLE_5_2],
+  ['claude-fable-5-1', FABLE_5_1],
+  ['claude-mythos-5-1', FABLE_5_1],
+  ['claude-fable-5', FABLE_5],
+  ['claude-mythos-5', FABLE_5],
+  ['claude-opus-5-6', OPUS_5_5],
+  ['claude-opus-5-5', OPUS_5_5],
+  ['claude-opus-5', OPUS_4_5],
+  ['claude-opus-4-8', OPUS_4_5],
+  ['claude-opus-4-7', OPUS_4_5],
+  ['claude-opus-4-6', OPUS_4_5],
+  ['claude-opus-4-5', OPUS_4_5],
+  ['claude-opus-4-1', OPUS_4],
+  ['claude-opus-4', OPUS_4],
+  ['claude-sonnet-5-6', SONNET_5_5],
+  ['claude-sonnet-5-5', SONNET_5_5],
+  ['claude-sonnet-5', [2, 10, 0.2, 2.5, 4]],
+  ['claude-sonnet-4-6', [3, 15, 0.3, 3.75, 6]],
   ['claude-haiku-5-5', [0.1, 0.5, 0.01, 0.125, 0.2]],
-  ['claude-opus-5', [5, 25, 0.5, 6.25, 10]],
-  ['claude-opus-4-', [5, 25, 0.5, 6.25, 10]],
-];
+  ['claude-haiku-4-5', [1, 5, 0.1, 1.25, 2]],
+]);
+// A request whose prompt is longer than this many tokens is priced by the second list.
+const LONG_PROMPTS = new Map([['claude-haiku-5-5', [100_000, [0.5, 2.5, 0.05, 0.625, 1]]]]);
+const DATED = /-\d{8}$/;
 const SHOWN = 5;
 
-export function priceOf(model) {
-  return PRICES.find(([prefix]) => String(model ?? '').startsWith(prefix))?.[1] ?? null;
+// `prompt`: the tokens one request read, which decide the price where a long prompt costs more.
+export function priceOf(model, prompt = 0) {
+  const id = String(model ?? '').replace(DATED, '');
+  const [longer, long] = LONG_PROMPTS.get(id) ?? [Infinity];
+  return prompt > longer ? long : (PRICES.get(id) ?? null);
 }
 
 // Null for a model without a price: its tokens are counted, its cost is not guessed.
-export function costOf(usage, model) {
-  const price = priceOf(model);
+export function costOf(usage, model, prompt = usage.input + usage.cacheRead + usage.cacheWrite) {
+  const price = priceOf(model, prompt);
   if (!price) return null;
   const hour = Math.min(usage.cacheWriteHour, usage.cacheWrite);
   const parts = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite - hour, hour];
@@ -67,6 +95,18 @@ function callOf({ at, side, model, effort, usage }, mode) {
     context: usage.input + usage.cacheWrite + usage.cacheRead,
     usd: costOf(usage, model),
   };
+}
+
+// Requests Claude Code made on its own are no answers of a transcript: `modelCallsOf` reads them.
+// `seen` as above: a session that continues another may keep them again.
+export function ownCallsOf(records, seen = new Set()) {
+  const calls = [];
+  for (const { id, source, ...answer } of records) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    calls.push({ ...callOf({ ...answer, side: true }, null), source });
+  }
+  return calls;
 }
 
 // What followed each approved plan: the requests up to the next turn in plan mode.
@@ -135,6 +175,16 @@ function agentRows(runs) {
   return [...rows.values()].sort((a, b) => b.usd - a.usd || b.tokens - a.tokens);
 }
 
+const ownKey = (call) => [call.source, call.model, call.effort].join('\n');
+
+function ownRows(calls) {
+  const named = new Map(calls.map((call) => [ownKey(call), call]));
+  return rowsBy(calls, ownKey).map(({ key, ...sums }) => {
+    const { source, model, effort } = named.get(key);
+    return { source, model, effort, ...sums };
+  });
+}
+
 // Claude Code keeps the tokens it counted for each model and what it priced them at. Its count
 // does not cover every request of a session, so the prices are compared on its own tokens.
 function recordedOf(sessions) {
@@ -143,7 +193,8 @@ function recordedOf(sessions) {
   return {
     sessions: kept.length,
     usd: sum(rows.map((row) => row.usd)),
-    counted: sum(rows.map((row) => costOf(row.usage, row.model))),
+    // The sum of a session is no prompt: it is priced as short prompts, whatever its size.
+    counted: sum(rows.map((row) => costOf(row.usage, row.model, 0))),
   };
 }
 
@@ -159,13 +210,15 @@ function inRange(session, range) {
   const strays = session.calls.filter((call) => call.side && inside(call));
   const main = session.calls.filter((call) => !call.side && inside(call));
   const agents = strays.length ? [...runs, { type: 'agent', calls: strays }] : runs;
-  const all = [...main, ...agents.flatMap((run) => run.calls)];
+  const own = (session.own ?? []).filter(inside);
+  const all = [...main, ...agents.flatMap((run) => run.calls), ...own];
   const first = session.continued ? null : session.calls.find((call) => !call.side);
   return {
     id: session.id,
     project: session.project,
     main,
     agents,
+    own,
     all,
     usd: usdOf(all),
     recorded: session.recorded,
@@ -188,7 +241,14 @@ const topOf = (sessions) =>
     .sort((a, b) => b.usd - a.usd || b.tokens - a.tokens)
     .slice(0, SHOWN);
 
-// A session is `{ id, project, calls, marks, recorded, continued, agents: [{ type, calls }] }`.
+const sumsOf = (calls) => ({
+  requests: calls.length,
+  tokens: sum(calls.map(tokensOf)),
+  usd: usdOf(calls),
+});
+
+// A session is `{ id, project, calls, marks, recorded, continued, agents: [{ type, calls }] }`,
+// with `own` where Claude Code kept requests it made on its own.
 export function summarize(sessions, { since = -Infinity, until = Infinity } = {}) {
   const range = { since, until };
   const active = sessions
@@ -198,6 +258,7 @@ export function summarize(sessions, { since = -Infinity, until = Infinity } = {}
   const main = active.flatMap((session) => session.main);
   const runs = active.flatMap((session) => session.agents);
   const side = runs.flatMap((run) => run.calls);
+  const own = active.flatMap((session) => session.own);
   const builds = active.flatMap((session) => session.builds);
   const unpriced = all.filter((call) => call.usd === null);
   const projects = active.flatMap((session) =>
@@ -225,12 +286,8 @@ export function summarize(sessions, { since = -Infinity, until = Infinity } = {}
     models: rowsBy(all, (call) => call.model),
     efforts: rowsBy(all, (call) => call.effort),
     modes: rowsBy(main, (call) => call.mode),
-    agents: {
-      requests: side.length,
-      tokens: sum(side.map(tokensOf)),
-      usd: usdOf(side),
-      rows: agentRows(runs),
-    },
+    agents: { ...sumsOf(side), rows: agentRows(runs) },
+    own: { ...sumsOf(own), rows: ownRows(own) },
     context: {
       mean: main.length ? Math.round(sum(main.map((call) => call.context)) / main.length) : null,
       start: median(active.map((session) => session.start)),

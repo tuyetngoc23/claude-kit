@@ -80,16 +80,25 @@ if (kind === 'settings') {
   if (!allow.includes('Bash(ckit *)')) allow.push('Bash(ckit *)');
   const env = object(data, 'env');
   env.GIT_OPTIONAL_LOCKS ??= '0';
-  // A modelPicker row for opusplan is dropped as a copy of Sonnet, which opusplan resolves to;
-  // Claude Code matches this custom row by its exact value. A custom row the user set stays.
+  // Claude Code before 2.1.345 drops a modelPicker row for opusplan, so the row is this custom
+  // option, which it matches by its exact value. A custom row the user set stays.
+  const ROW_TEXT = 'Use Opus in plan mode, Sonnet otherwise';
   if (env.ANTHROPIC_CUSTOM_MODEL_OPTION === undefined) {
     env.ANTHROPIC_CUSTOM_MODEL_OPTION = 'opusplan';
     env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME ??= 'Opus Plan Mode';
-    env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION ??=
-      'Use Opus in plan mode, Sonnet otherwise (ckit: add /advisor fable for fable-plan)';
+    env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION ??= ROW_TEXT;
   } else if (env.ANTHROPIC_CUSTOM_MODEL_OPTION !== 'opusplan') {
     console.log(
       `kept ${file}: env.ANTHROPIC_CUSTOM_MODEL_OPTION is "${env.ANTHROPIC_CUSTOM_MODEL_OPTION}", so /model shows that row instead of Opus Plan Mode`,
+    );
+  } else if (
+    env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION ===
+    `${ROW_TEXT} (ckit: add /advisor fable for fable-plan)`
+  ) {
+    // ckit wrote that text while it had presets with an advisor, which Claude Code is retiring.
+    env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION = ROW_TEXT;
+    console.log(
+      `changed the text of the Opus Plan Mode row in ${file}: it no longer names the advisor, which Claude Code has deprecated`,
     );
   }
   // ckit refuses a commit that credits an AI agent, so Claude Code is told to ask for no such

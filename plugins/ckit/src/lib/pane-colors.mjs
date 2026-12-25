@@ -1,6 +1,6 @@
 // For panes that are looked at from a terminal without 24-bit color: herdr tells every pane
 // that it has it, so a marked block in the shell startup file takes COLORTERM away again.
-import { SettingsError } from './model-presets.mjs';
+import { SettingsError } from './claude-settings.mjs';
 import { shellBlock, shellFile, shellName } from './shell-block.mjs';
 
 export const MODES = ['256', 'truecolor'];

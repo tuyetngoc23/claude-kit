@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { serialize, SettingsError } from './claude-settings.mjs';
 import { isPlainObject } from './config.mjs';
 import { readState, readText, RULES_DIR, saveState } from './herdr-profile.mjs';
-import { serialize, SettingsError } from './model-presets.mjs';
 import { shellQuote, shortHash, STATE_DIR } from './root.mjs';
 import { shellBlock, shellFile } from './shell-block.mjs';
 

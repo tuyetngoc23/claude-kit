@@ -101,9 +101,6 @@ const ALLOW = [
   'git config user.name',
   'git help commit',
   'git --version',
-  'ckit model',
-  'ckit model status --config-dir "$CLAUDE_CONFIG_DIR"',
-  'ckit model use --help',
   'ckit herdr',
   'ckit herdr status',
   'ckit herdr decline',
@@ -150,8 +147,6 @@ const ALLOW = [
 ];
 
 const DENY = [
-  'ckit model use "$PRESET"',
-  'ckit model off --config-dir "$DIR"',
   'ckit herdr apply --colors "$MODE"',
   'ckit herdr "$ACTION"',
   'ckit queue release "$SESSION"',
@@ -289,13 +284,10 @@ const ASK = [
   'pnpm test -- --watch=false',
   'find src -name "*.bak" -delete',
   "ckit guard run --label install --shell 'pnpm add lodash'",
-  'ckit model use opus-plan',
-  'ckit model off --config-dir /srv/claude',
-  'node /opt/kit/bin/ckit model off',
-  "bash -c 'ckit model use fable-plan'",
   'ckit herdr apply',
   'ckit herdr off',
   'ckit herdr pane-colors 256',
+  'node /opt/kit/bin/ckit herdr off',
   "bash -c 'ckit herdr apply --colors ansi'",
   'ckit queue release',
   'ckit queue release 1a2b3c4d',
@@ -303,11 +295,11 @@ const ASK = [
   `ckit cache clean --plan ${CACHE_PLAN}`,
   `node /opt/kit/bin/ckit cache clean --plan=${CACHE_PLAN}`,
   `bash -c 'ckit cache clean --plan ${CACHE_PLAN}'`,
-  "ckit guard run --shell 'ckit model off'",
+  "ckit guard run --shell 'ckit herdr off'",
   'ckit serve ensure -- ng serve && ng serve --port 4300',
   "ckit serve ensure --shell 'pnpm add lodash && ng serve'",
   'ckit guard run --label serve -- ng serve',
-  'env TERM=dumb ckit model use opus-plan',
+  'env TERM=dumb ckit herdr apply',
   'vitest run',
   'vite',
   'vite build',
@@ -1499,7 +1491,7 @@ describe('install consent', () => {
       /^STAYS on this machine: .*\n.*inline command of a skill.*run it with the Bash tool/s,
     );
     assert.ok(!fs.existsSync(path.join(installs, 'pending', 'toolu_inline_01.json')));
-    assert.equal(inline('ckit model use opus-plan').permissionDecision, 'deny');
+    assert.equal(inline('ckit herdr apply').permissionDecision, 'deny');
     for (const command of ['git status --short', 'ckit installs list', 'ckit map'])
       assert.equal(inline(command), null, command);
     assert.equal(bash('git push').hookEventName, 'PreToolUse');
@@ -1516,30 +1508,6 @@ describe('install consent', () => {
         asked.permissionDecisionReason,
         /^session-guard failed \(.+\) and this command looks like it installs something/,
       );
-    } finally {
-      fs.rmSync(broken, { recursive: true, force: true });
-    }
-  });
-
-  test('a model preset change asks, is refused where nobody can be asked, and survives a failing guard', () => {
-    const asked = bash('ckit model use opus-plan');
-    assert.equal(asked.permissionDecision, 'ask');
-    assert.match(asked.permissionDecisionReason, /^model preset: this writes `model`/);
-    assert.equal(bash('ckit model status'), null);
-    for (const mode of ['dontAsk', 'bypassPermissions']) {
-      const refused = bash('ckit model off', { mode });
-      assert.equal(refused.permissionDecision, 'deny', mode);
-      assert.match(refused.permissionDecisionReason, /cannot ask the user/);
-    }
-    const allow = { CLAUDE_KIT_INSTALL_POLICY: 'allow' };
-    assert.equal(bash('ckit model use fable-plan', { vars: allow }).permissionDecision, 'ask');
-    const broken = fs.mkdtempSync(path.join(os.tmpdir(), 'session-guard-broken-'));
-    fs.writeFileSync(path.join(broken, 'installs'), '');
-    const vars = { CLAUDE_KIT_STATE_DIR: broken };
-    try {
-      assert.equal(bash('ckit model use opus-plan', { vars }).permissionDecision, 'ask');
-      const refused = bash('ckit model use opus-plan', { vars, mode: 'dontAsk' });
-      assert.equal(refused.permissionDecision, 'deny');
     } finally {
       fs.rmSync(broken, { recursive: true, force: true });
     }

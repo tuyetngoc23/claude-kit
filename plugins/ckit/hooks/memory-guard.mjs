@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ckit hook: refuses unguarded heavy Bash commands (and names the guarded one to run), sends dev
 // servers to the one every session shares, and stops leftover guard scopes. Wired in hooks.json.
+import { setTimeout as sleep } from 'node:timers/promises';
 import { loadConfig } from '../src/lib/config.mjs';
 import {
   classifyHeavy,
@@ -28,6 +29,8 @@ const GUARDED =
   /(^|[\s;&|(])ckit (guard run|verify)\b|(^|\/)bin\/ckit\b|memory-guard\/scripts\/guard\.mjs|verify-changes\/scripts\/verify\.mjs/;
 // Cheap first look; whether the word is a command is decided by parsing the line.
 const KILLER = /\b(kill|pkill|killall|fuser)\b/;
+// Claude Code ends a command it stops with SIGTERM and kills it 1.5 s later (seen with 2.1.358).
+const KILLED_AFTER_MS = Number(process.env.CLAUDE_KIT_GUARD_KILLED_AFTER_MS) || 2500;
 
 let input;
 try {
@@ -59,6 +62,8 @@ function handle(
   const session8 = sessionTag(sessionId);
   if (event === 'SessionStart') return sessionStart(cwd || ROOT);
   if (event === 'Stop') return stop(session8);
+  // No Stop hook follows an interrupt, and nothing a hook prints then is read.
+  if (event === 'Interrupt') return void interrupted(session8).catch(() => {});
   if (event === 'SessionEnd') return stopScopes((scope) => scope.session8 === session8);
   if (tool !== 'Bash') return;
   const command = toolInput.command ?? '';
@@ -108,7 +113,7 @@ function serverReason(command) {
 function postToolUse(event, command, session8, floorMB) {
   const notes = [];
   if (event === 'PostToolUseFailure' || GUARDED.test(command))
-    notes.push(...stopScopes((scope) => scope.session8 === session8 && !scope.runnerAlive));
+    notes.push(...stopLeftovers(session8));
   const mem = readMemory();
   if (mem.availableMB != null && mem.availableMB < floorMB) {
     // A system that calls its own memory normal (macOS) still starts a job: nothing to wait for.
@@ -122,7 +127,7 @@ function postToolUse(event, command, session8, floorMB) {
 }
 
 function stop(session8) {
-  const notes = stopScopes((scope) => scope.session8 === session8 && !scope.runnerAlive);
+  const notes = stopLeftovers(session8);
   if (notes.length) context('Stop', `memory-guard: ${notes.join('; ')}`);
 }
 
@@ -148,6 +153,21 @@ function sharedServers(cwd) {
   return mine.length
     ? ` · dev server of this directory, shared: ${mine.join(', ')}; \`${SERVE_COMMAND}\` reuses it`
     : '';
+}
+
+// What a runner of this session left when it ended without stopping its job, as a killed one does.
+function stopLeftovers(session8) {
+  return stopScopes((scope) => scope.session8 === session8 && !scope.runnerAlive);
+}
+
+// The runner of the command that was stopped may still be ending its job, and is killed when
+// that takes too long: what it leaves then is found by a second look, after that kill.
+async function interrupted(session8) {
+  const mine = guardJobs().filter((job) => job.session8 === session8);
+  stopJobs(mine.filter((job) => !job.runnerAlive));
+  if (!mine.some((job) => job.runnerAlive)) return;
+  await sleep(KILLED_AFTER_MS);
+  stopLeftovers(session8);
 }
 
 function stopScopes(select) {

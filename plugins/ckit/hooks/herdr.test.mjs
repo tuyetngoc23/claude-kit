@@ -139,6 +139,8 @@ describe('herdr label hook', () => {
       [
         ['Elicitation', '', true],
         ['ElicitationResult', '', true],
+        // Claude Code takes no "async" on this event, and the user may type while its hooks run.
+        ['Interrupt', '', false],
         ['PermissionRequest', '', true],
         ['PostToolUse', dialogs, true],
         ['PostToolUseFailure', dialogs, true],
@@ -154,7 +156,13 @@ describe('herdr label hook', () => {
   });
 
   test('does nothing outside a herdr pane, or on a machine that has not applied the profile', () => {
-    for (const event of ['UserPromptSubmit', 'Stop', 'PermissionRequest', 'SessionStart'])
+    for (const event of [
+      'UserPromptSubmit',
+      'Stop',
+      'Interrupt',
+      'PermissionRequest',
+      'SessionStart',
+    ])
       silent(run({ hook_event_name: event, tool_name: 'Bash' }, {}));
     silent(run({ hook_event_name: 'Stop' }, { HERDR_ENV: '1' }));
     for (const answer of ['declined', 'off']) {
@@ -242,6 +250,14 @@ describe('herdr label hook', () => {
       stop({ background_tasks: 'none', session_crons: null })[1],
       'bg --clear-state-labels',
     );
+  });
+
+  test('an interrupt takes off what the turn waited for: a dialog, and its place in the queue', () => {
+    const before = Date.now();
+    silent(run({ hook_event_name: 'Interrupt', source: 'user', reason: 'stop', via: 'terminal' }));
+    assert.deepEqual(labels(), ['ask --clear-state-labels', 'queue --clear-state-labels']);
+    // Later than the label of the hook that waited, which herdr would otherwise keep.
+    for (const [, seq] of reports()) assert.ok(seq >= before && seq <= Date.now(), `${seq}`);
   });
 
   test('a question that herdr sees as blocked gets its label and nothing more', () => {

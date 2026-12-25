@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attributionState, describeAttribution } from '../lib/attribution.mjs';
+import { defaultConfigDir, readSettings, settingsFile } from '../lib/claude-settings.mjs';
 import { configLayers, gitMode, loadConfig } from '../lib/config.mjs';
 import { describeProtected } from '../lib/git-branches.mjs';
 import { commitRulesInForce, protectedInForce, remotesWithoutDefault } from '../lib/git-gate.mjs';
@@ -18,7 +19,6 @@ import {
   readPressure,
   swapText,
 } from '../lib/memory.mjs';
-import { defaultConfigDir, describeStatus, presetStatus } from '../lib/model-presets.mjs';
 import { canSeeSockets, hasProcNet } from '../lib/net.mjs';
 import { hasProc } from '../lib/procfs.mjs';
 import { resolveFrom } from '../lib/project.mjs';
@@ -65,9 +65,7 @@ export function run() {
   lines.push(memoryLine(base));
   lines.push(speedLine(base.speedPolicy));
   lines.push(queueLine(base.sessionQueue));
-  lines.push(platformLine());
-  const preset = presetStatus(defaultConfigDir());
-  lines.push(`model preset ${describeStatus(preset)} · ${preset.file}`);
+  lines.push(platformLine(), ...advisorLines());
   const profile = profileStatus();
   lines.push(
     `herdr profile ${describeProfile(profile)}${profile.file ? ` · ${profile.file}` : ''}`,
@@ -184,6 +182,20 @@ function platformLine() {
       ? 'lsof'
       : 'nothing (lsof is missing: ckit serve cannot find a dev server)';
   return `platform ${process.platform} · processes from ${hasProc() ? '/proc and ps' : 'ps'} · sockets from ${sockets} · guard jobs kept as ${isAvailable() ? 'systemd scopes' : 'notes in the state dir'}`;
+}
+
+// Claude Code stops consulting an advisor; a config directory that still names one is told so.
+function advisorLines() {
+  try {
+    const file = settingsFile(defaultConfigDir());
+    const { advisorModel } = readSettings(file).data;
+    if (typeof advisorModel !== 'string' || !advisorModel) return [];
+    return [
+      `advisorModel ${advisorModel} · ${file} · Claude Code's advisor is deprecated: off from 2027-01-05 UTC, or from 2027-01-20 for accounts through AWS or Google Cloud, and the key does nothing after that. Choose one model with /model`,
+    ];
+  } catch {
+    return [];
+  }
 }
 
 // A stamp above this copy means another config directory or an open session runs a newer ckit.

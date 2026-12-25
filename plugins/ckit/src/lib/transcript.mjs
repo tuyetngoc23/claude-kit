@@ -23,6 +23,7 @@ const RESULT = /"content":\[\{[^{}[\]]*"type":"tool_result"/;
 export const SYNTHETIC = '<synthetic>';
 // What `/effort max` and `/effort auto` answer; the answer is kept as a user record.
 const EFFORT_SET = /^<local-command-stdout>(?:Set effort level to|Effort level set to) ([\w-]+)/;
+const MODEL_CALLS = path.join('subagents', 'model-calls', 'calls.jsonl.record');
 // Bookkeeping lines begin with their type. These kinds are large or unused, so they are not parsed.
 const UNREAD = new Set([
   'api-request-blob',
@@ -274,6 +275,43 @@ export function agentsOf(file) {
       file: path.join(dir, name),
       meta: readJson(path.join(dir, name.replace(/\.jsonl$/, '.meta.json'))) ?? {},
     }));
+}
+
+// Requests Claude Code makes on its own, such as the one that compacts a conversation. What was
+// sent, the prompt and the answer are records that name their parent: two requests can overlap.
+export function modelCallsOf(file) {
+  const sent = new Map();
+  const calls = [];
+  for (const record of recordsOf(path.join(file.replace(/\.jsonl$/, ''), MODEL_CALLS))) {
+    const call = record.attachment?.type === 'model_call' ? record.attachment : null;
+    const from = sent.get(record.parentUuid);
+    const at = Date.parse(record.timestamp);
+    if (call?.sent)
+      sent.set(record.uuid, {
+        model: call.sent.model ?? null,
+        effort: call.sent.output_config?.effort ?? null,
+      });
+    else if (!call && from) sent.set(record.uuid, from);
+    else if (call?.came?.usage && Number.isFinite(at))
+      calls.push({
+        id: call.came.requestId ?? record.uuid,
+        at,
+        source: call.source ?? null,
+        model: from?.model ?? null,
+        effort: from?.effort ?? null,
+        usage: usageOf(call.came.usage),
+      });
+  }
+  return calls;
+}
+
+function recordsOf(file) {
+  try {
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    return lines.map(parse).filter((record) => record && typeof record === 'object');
+  } catch {
+    return [];
+  }
 }
 
 // Without `results` the records of the user are not parsed: tool results are most of a file,
