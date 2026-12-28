@@ -2,8 +2,9 @@
 // turn, and a session that does nothing else never takes a place in the queue.
 import path from 'node:path';
 import { gitVerdict } from './git-reads.mjs';
+import { onDisk } from './manifest.mjs';
 import { evaluateCommand } from './policy.mjs';
-import { ROOT } from './root.mjs';
+import { canonical, ROOT } from './root.mjs';
 import { nestedCheckout, ownPath } from './session-queue.mjs';
 import { ckitReports, ckitWords, walkLine } from './session-queue-where.mjs';
 import { readsOnly } from './timing.mjs';
@@ -74,11 +75,11 @@ export function also(program, args) {
 }
 
 // Output sent to a file outside this checkout changes nothing a session here works on. A target
-// built from a variable could be anywhere, so it counts as inside.
+// built from a variable could be anywhere, so it counts as inside; one behind a link is looked up.
 export function outside(root) {
   return (target) => {
     if (target.dynamic || !path.isAbsolute(target.text)) return false;
-    const rel = path.relative(root, path.resolve(target.text));
+    const rel = path.relative(root, canonical(onDisk(path.resolve(target.text))));
     return rel.startsWith('..') || path.isAbsolute(rel);
   };
 }

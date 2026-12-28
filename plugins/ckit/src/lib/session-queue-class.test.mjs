@@ -98,6 +98,13 @@ describe('classify: shell lines', () => {
     assert.deepEqual(bash('git pull'), { kind: 'wide', claims: [], watch: false });
   });
 
+  test('a path through a link that leads here is no other clone', () => {
+    const link = path.join(base, 'link');
+    fs.symlinkSync(root, link);
+    assert.equal(bash(`git -C ${link} switch -c feat/x`).kind, 'wide');
+    assert.deepEqual(bash(`echo x > ${link}/src/a.ts`).claims, ['src/a.ts']);
+  });
+
   test('a line that works in another clone or worktree throughout only looks from here', () => {
     const lines = [
       `git -C ${other} switch -c feat/x`,

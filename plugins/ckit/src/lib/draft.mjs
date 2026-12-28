@@ -5,9 +5,9 @@ import path from 'node:path';
 import { draftDir, readDrafts } from './draft-call.mjs';
 import { changedRanges, merge3 } from './ledger-merge.mjs';
 import { handOverAll, holders, open } from './ledger.mjs';
-import { baselineFile, readManifest, recordChanges, saveBaseline } from './manifest.mjs';
+import { baselineFile, onDisk, readManifest, recordChanges, saveBaseline } from './manifest.mjs';
 import { activeOthers, foreignChanges, sharedWith } from './overlap.mjs';
-import { ROOT } from './root.mjs';
+import { canonical, ROOT } from './root.mjs';
 import { ownPath } from './session-queue.mjs';
 
 const EMPTY = Buffer.alloc(0);
@@ -61,7 +61,7 @@ function forget(id, index, rel) {
 export function take(id, files, { to = null, cwd = process.cwd() } = {}) {
   if (!files.length) return { refused: 'name the files to take' };
   const home = to === null ? path.join(draftDir(id), 'files') : path.resolve(cwd, to);
-  if (to !== null && inside(home))
+  if (to !== null && inside(canonical(onDisk(home))))
     return {
       refused: `${to} lies inside this checkout, where a draft would be a file of the project. Name a folder outside it with --to, such as one in the scratchpad of the session.`,
     };
