@@ -68,6 +68,7 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 - Git rules: the folders no session may remove (the repository, `.git`, `node_modules`, build output and caches) were known by one spelling of their path. On macOS `rm -rf .GIT` went through although it removes `.git`, and so did a path that leads there through a link, such as `/tmp/…` for `/private/tmp/…`. A path is now judged as it is typed and as the disk has it. `trash <path>` and a move into `~/.Trash` count as a removal.
 - Files of a session, macOS: an edit under another spelling of a name (`README.MD` for `README.md`, or an accented name in its decomposed form) was recorded as a file of its own. The session queue then let another session edit the same file, and `ckit stage` did not know it as one of the session's files. The name on the disk counts now, with accents in the form git uses on macOS.
 - `sed -i '' 's/a/b/' file`, as the sed of macOS wants it, recorded the expression as a changed file, and `sed -I` was taken for a lookup, which waits for no other session.
+- Install rules: `brew upgrade`, `reinstall`, `tap` and `bundle`, `port`, `mas`, `installer -pkg`, `softwareupdate` with an option that downloads or installs, and `xcode-select --install` ran without a question. The uninstall command for a formula with a version keeps the version (`brew uninstall node@20`). On macOS the prompt for `playwright install` and `cypress install` names `~/Library/Caches`, where these downloads are kept there.
 
 ### Upgrade notes
 

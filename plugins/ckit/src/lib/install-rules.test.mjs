@@ -108,6 +108,55 @@ describe('detectInstall', () => {
     assert.equal(kind('brew install jq'), 'user');
   });
 
+  test('Homebrew: whatever fetches packages, with the command that takes them away', () => {
+    for (const [command, names, remove] of [
+      ['brew install --cask iterm2 jq', ['iterm2', 'jq'], 'brew uninstall iterm2 jq'],
+      ['brew install node@20', ['node@20'], 'brew uninstall node@20'],
+      ['brew reinstall jq', ['jq'], 'brew uninstall jq'],
+      ['brew tap user/repo', ['user/repo'], 'brew untap user/repo'],
+      ['brew tap user/repo https://example.com/x.git', ['user/repo'], 'brew untap user/repo'],
+      ['brew upgrade', [], null],
+      ['brew upgrade jq', ['jq'], null],
+      ['brew bundle', [], null],
+      ['brew bundle install --file ./Brewfile', [], null],
+      ['brew bundle --file=./Brewfile', [], null],
+    ]) {
+      const found = detect(command);
+      assert.deepEqual(
+        [found?.kind, found?.names, found?.remove],
+        ['user', names, remove],
+        command,
+      );
+    }
+    assert.equal(detect('brew install "$FORMULA"').dynamic, true);
+  });
+
+  test('MacPorts, the App Store and the installers of macOS itself', () => {
+    const port = detect('port install jq +universal');
+    assert.deepEqual(
+      [port.kind, port.names, port.remove],
+      ['system', ['jq'], 'sudo port uninstall jq'],
+    );
+    assert.deepEqual(
+      [detect('mas install 497799835').kind, detect('mas upgrade').remove],
+      ['user', null],
+    );
+    for (const command of [
+      'port upgrade outdated',
+      'mas get 497799835',
+      'mas lucky xcode',
+      'installer -pkg ./tool.pkg -target /',
+      'softwareupdate -i -a',
+      'softwareupdate -ia',
+      'softwareupdate --install --recommended',
+      'softwareupdate --download --all',
+      'softwareupdate --fetch-full-installer --full-installer-version 15.5',
+      'softwareupdate --install-rosetta --agree-to-license',
+      'xcode-select --install',
+    ])
+      assert.ok(kind(command), command);
+  });
+
   test('one-off runners name the package they would download', () => {
     const npx = detect('npx -y cowsay@1.5 hi');
     assert.deepEqual(
@@ -135,7 +184,9 @@ describe('detectInstall', () => {
   });
 
   test('downloads and remote installers', () => {
-    assert.equal(detect('playwright install chromium').where, '~/.cache/ms-playwright');
+    const caches = process.platform === 'darwin' ? '~/Library/Caches' : '~/.cache';
+    assert.equal(detect('playwright install chromium').where, `${caches}/ms-playwright`);
+    assert.equal(detect('cypress install').where, `${caches}/Cypress`);
     assert.equal(kind('playwright install-deps'), 'download');
     assert.equal(kind('cypress install'), 'download');
     assert.equal(detect('puppeteer browsers install chrome').tool, 'puppeteer browsers install');
@@ -178,6 +229,28 @@ describe('detectInstall', () => {
       'playwright install --dry-run',
       'puppeteer browsers list',
       'corepack enable',
+      'brew update',
+      'brew list',
+      'brew tap',
+      'brew tap --repair',
+      'brew upgrade --dry-run',
+      'brew upgrade -n jq',
+      'brew bundle check --verbose',
+      'brew bundle dump --file=/tmp/Brewfile',
+      'brew services start redis',
+      'port installed',
+      'port selfupdate',
+      'mas list',
+      'mas outdated',
+      'installer -pkginfo -pkg ./tool.pkg',
+      'installer -showChoicesXML -pkg ./tool.pkg -target /',
+      'installer -dominfo',
+      'softwareupdate --list',
+      'softwareupdate -l',
+      'softwareupdate --history',
+      'softwareupdate --list-full-installers',
+      'xcode-select -p',
+      'xcode-select --switch /Applications/Xcode.app',
       'echo "npm install -g x"',
       'eval "$(ssh-agent -s)"',
       'source <(kubectl completion bash)',
@@ -253,6 +326,9 @@ describe('helpers', () => {
       'sudo apt-get install "jq',
       'curl https://example.com/i.sh | sh "',
       'ckit installs add "x',
+      'brew upgrade "jq',
+      'sudo port install "jq',
+      'softwareupdate --install "macOS',
     ])
       assert.ok(INSTALL_WORD.test(command), command);
     assert.ok(!INSTALL_WORD.test('git commit -m "install the hook'));
@@ -388,7 +464,15 @@ describe('installVerdict', () => {
       ['npm ci', /^STAYS in this project: `npm ci` installs or updates its dependencies/],
       ['pip install requests', /uninstall with `pip uninstall -y requests`/],
       ['apt-get install -y jq', /system package jq .*`sudo apt-get remove -- jq`/],
-      ['playwright install', /downloads browser binaries .* into ~\/\.cache\/ms-playwright/],
+      ['playwright install', /downloads browser binaries .* into ~\/\S+\/ms-playwright\./],
+      [
+        'brew install jq',
+        /`brew install jq`\. ckit cannot remove it; uninstall with `brew uninstall jq`/,
+      ],
+      ['brew upgrade', /^STAYS on this machine: `brew upgrade`\. ckit cannot undo it\./],
+      ['port install jq', /system package jq \(`port install`\).*`sudo port uninstall jq`/],
+      ['softwareupdate -i -a', /^STAYS on this machine: `softwareupdate -i -a`/],
+      ['xcode-select --install', /^STAYS on this machine: `xcode-select --install`/],
       ['sh -c "$(curl -fsSL https://example.com/i.sh)"', /^Remote installer/],
     ];
     for (const [command, pattern] of cases) {
