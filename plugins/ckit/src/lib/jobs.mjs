@@ -122,6 +122,12 @@ export function plainJobs({
   return jobs;
 }
 
+// The process groups of the jobs that were started inside `unit`: each is measured by itself.
+export const groupsInside = (unit) =>
+  readNotes()
+    .filter((note) => Array.isArray(note.around) && note.around.includes(unit))
+    .map((note) => note.group);
+
 // The jobs that were started inside `unit` and end with it. The notes are read first: only one
 // that names the unit is worth the look at the processes that `plainJobs` takes.
 export function partsOf(unit) {
