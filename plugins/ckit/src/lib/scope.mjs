@@ -590,7 +590,8 @@ export function living(pids) {
   const there = pids.filter(answers);
   if (!there.length) return there;
   const dead = hasProc() ? new Set(there.filter(isZombie)) : zombies(there);
-  return there.filter((pid) => !dead.has(pid));
+  // Asked once more: a zombie that was reaped since the first look is in no list of zombies.
+  return there.filter((pid) => !dead.has(pid) && answers(pid));
 }
 
 function answers(pid) {

@@ -71,6 +71,7 @@ What changed in ckit, newest first. The format follows [Keep a Changelog](https:
 - `sed -i '' 's/a/b/' file`, as the sed of macOS wants it, recorded the expression as a changed file, and `sed -I` was taken for a lookup, which waits for no other session.
 - Install rules: `brew upgrade`, `reinstall`, `tap` and `bundle`, `port`, `mas`, `installer -pkg`, `softwareupdate` with an option that downloads or installs, and `xcode-select --install` ran without a question. The uninstall command for a formula with a version keeps the version (`brew uninstall node@20`). On macOS the prompt for `playwright install` and `cypress install` names `~/Library/Caches`, where these downloads are kept there.
 - Memory guard, on a machine without systemd (macOS): a process that leads a process group of its own, such as the browser Playwright and Puppeteer start, was left out of what a job was measured to use, so the next run held back too little: a test run with 400 MB in such a process read as 39 MB. When the first process of a job had ended before its others, such a process outlived the job as well.
+- Memory guard and `ckit serve`: a process that had just ended could be taken for one that still runs, when the system cleared it away while ckit was looking at it. `ckit serve stop` then said of a server it had stopped that it did not stop in time.
 - `ckit cache`: the report looked for the pnpm store where Linux has it. On macOS that is `~/Library/pnpm/store`.
 
 ### Upgrade notes
