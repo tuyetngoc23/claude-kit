@@ -251,7 +251,10 @@ const SHARED = [
   ['npm cache', (ctx) => path.join(path.dirname(ctx.paths.npx), '_cacache'), '`npm cache verify`'],
   [
     'pnpm store',
-    (ctx) => path.join(ctx.home, '.local', 'share', 'pnpm', 'store'),
+    (ctx) =>
+      ctx.platform === 'darwin'
+        ? path.join(ctx.home, 'Library', 'pnpm', 'store')
+        : path.join(ctx.home, '.local', 'share', 'pnpm', 'store'),
     '`pnpm store prune`',
   ],
   ['pnpm cache', (ctx) => path.join(ctx.paths.caches, 'pnpm'), null],

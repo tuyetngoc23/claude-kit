@@ -204,7 +204,7 @@ Where nobody would be asked, the second step is refused: in the permission modes
 
 Limits:
 
-- On macOS, and on Linux without `/proc`, binaries and npx copies are reported and not removed, because ckit cannot tell there which process runs which file. Headless Chrome profiles are cleaned on Linux only, where `/proc` or `lsof` answers. No real Mac has run a clean yet; the tests describe such a machine.
+- On macOS, and on Linux without `/proc`, binaries and npx copies are reported and not removed, because ckit cannot tell there which process runs which file. Headless Chrome profiles are cleaned on Linux only, where `/proc` or `lsof` answers. On a real Mac (macOS 15.5) a clean has run in a home directory made for the test, not in one that is in use.
 - As root, in a container, in WSL and in a sandbox ckit only reports.
 - The prompt of the session guard needs ckit's hooks. In a config directory without the plugin only Claude Code's own permission prompt stands before the command.
 - The npx rule goes by the time of the last read that the filesystem keeps: `relatime` is enough, and with `noatime` the group is only reported. A backup or an indexer that reads the files makes a copy look used, which errs on the safe side. Removing a copy means that the next `npx <tool>` installs it again, and the install guard asks.

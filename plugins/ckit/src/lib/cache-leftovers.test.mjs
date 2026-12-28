@@ -409,4 +409,13 @@ describe('what is only reported', () => {
     );
     assert.equal(rows[1].text, '~/.cache/pnpm · shared by every project');
   });
+
+  test('the pnpm store is where pnpm keeps it on this system', () => {
+    dir(home, '.local', 'share', 'pnpm', 'store');
+    dir(home, 'Library', 'pnpm', 'store');
+    const store = (platform) =>
+      packageRows(ctxOf({ platform }), () => 1024).find((row) => row.label === 'pnpm store').text;
+    assert.match(store('linux'), /^~\/\.local\/share\/pnpm\/store · /);
+    assert.match(store('darwin'), /^~\/Library\/pnpm\/store · /);
+  });
 });
