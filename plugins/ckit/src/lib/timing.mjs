@@ -32,7 +32,7 @@ const BEFORE = new Set(
 );
 const VALUE_FLAGS = new Set(['-n', '-I', '-P', '-L', '-d', '-s', '-E', '-u', '-k']);
 const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
-const SED_IN_PLACE = /^(-[a-zA-Z]*i|--in-place)/;
+const SED_IN_PLACE = /^(-[a-zA-Z]*[iI]|--in-place)/;
 const FIND_WRITES = new Set(['-delete', '-fprint', '-fprint0', '-fprintf', '-fls']);
 const FIND_RUNS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 const READ_VERBS = {

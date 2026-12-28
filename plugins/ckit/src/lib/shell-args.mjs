@@ -1,5 +1,14 @@
 // Reading the arguments of a command: which words are options and which name something.
 
+const GNU_TOOLS = new Set(
+  `cat cp cut date df du egrep env fgrep find grep head ls mv nice nohup readlink realpath rm rmdir
+  sed shred sort stat stdbuf tail tee timeout touch truncate uniq unlink wc xargs`.split(/\s+/),
+);
+
+// Homebrew installs the GNU tools with a `g` in front: `gtimeout`, `gsed`, `grm`.
+export const plainTool = (program) =>
+  program.startsWith('g') && GNU_TOOLS.has(program.slice(1)) ? program.slice(1) : program;
+
 export function positionalWords(args, optionsWithValue) {
   const result = [];
   let optionsEnded = false;

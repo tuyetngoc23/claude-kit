@@ -232,6 +232,11 @@ describe('heavy', () => {
     assert.equal(label('cd src && ng build'), 'build');
     assert.equal(label('bash -c "ng test --watch=false"'), 'tests');
     assert.equal(label('nice -n 5 timeout 60 ng serve'), 'serve');
+    assert.equal(label('caffeinate -i -t 600 npx vitest run'), 'tests');
+    assert.equal(label('arch -arch x86_64 -e FOO=1 ng build'), 'build');
+    assert.equal(label('script -q /dev/null ng build'), 'build');
+    assert.equal(label('gtimeout -k 5 60 taskpolicy -c utility ng serve'), 'serve');
+    assert.equal(label('caffeinate -t 600'), null);
     assert.equal(label('for f in a b; do ng build; done'), 'build');
     assert.equal(label('ng test --watch=false && ng build'), 'build');
     assert.equal(label('agy -p hello'), 'agent');

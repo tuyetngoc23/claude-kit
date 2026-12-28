@@ -2,6 +2,7 @@
 // type-checks, installs) so the memory-guard can refuse to run them without a cap.
 import { parseShell } from './shell.mjs';
 import { packageScripts } from './policy.mjs';
+import { plainTool } from './shell-args.mjs';
 
 export const GUARD_COMMAND = 'ckit guard';
 export const SERVE_COMMAND = 'ckit serve ensure';
@@ -45,7 +46,7 @@ const WRAPPERS = {
   time: ['-f', '-o', '--format', '--output'],
   timeout: ['-s', '-k', '--signal', '--kill-after'],
   nohup: [],
-  env: ['-u', '--unset', '-C', '--chdir'],
+  env: ['-u', '--unset', '-C', '--chdir', '-P'],
   stdbuf: ['-i', '-o', '-e', '--input', '--output', '--error'],
   sudo: ['-u', '-g', '--user', '--group'],
   command: [],
@@ -53,8 +54,14 @@ const WRAPPERS = {
   builtin: [],
   noglob: [],
   nocorrect: [],
+  arch: ['-arch', '-d', '-e'],
+  caffeinate: ['-t', '-w'],
+  'sandbox-exec': ['-f', '-n', '-p', '-D'],
+  script: ['-t'],
+  taskpolicy: ['-d', '-g', '-c', '-t', '-l', '-p'],
+  xcrun: ['-sdk', '--sdk', '-toolchain', '--toolchain'],
 };
-const POSITIONALS_BEFORE_COMMAND = { timeout: 1 };
+const POSITIONALS_BEFORE_COMMAND = { timeout: 1, script: 1 };
 const NODE_WITH_VALUE = new Set([
   '-r',
   '--require',
@@ -167,7 +174,7 @@ const FRAMEWORK_COMMANDS = new Set(['dev', 'start', 'preview', 'build', 'generat
 const STORYBOOK_COMMANDS = new Set(['dev', 'build', 'init', 'add', 'upgrade', 'migrate']);
 const KILLERS = new Set(['kill', 'pkill', 'killall', 'fuser']);
 const XARGS_WITH_VALUE = new Set([
-  ...['-a', '-d', '-E', '-I', '-L', '-n', '-P', '-s'],
+  ...['-a', '-d', '-E', '-I', '-J', '-L', '-n', '-P', '-R', '-S', '-s'],
   ...['--arg-file', '--delimiter', '--max-args', '--max-procs', '--max-chars'],
 ]);
 
@@ -227,11 +234,13 @@ export function wrapCommand(command, { label = 'default', sessionId } = {}) {
 
 export function programName(word) {
   if (typeof word !== 'string' || !word) return '';
-  return word
-    .split(/[\\/]/)
-    .pop()
-    .toLowerCase()
-    .replace(/\.(exe|cmd|bat|com)$/, '');
+  return plainTool(
+    word
+      .split(/[\\/]/)
+      .pop()
+      .toLowerCase()
+      .replace(/\.(exe|cmd|bat|com)$/, ''),
+  );
 }
 
 function walk(source, state, depth) {
