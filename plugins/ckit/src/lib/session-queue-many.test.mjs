@@ -216,14 +216,18 @@ describe('one that waits to be alone', () => {
 describe('a call that several open turns hold up', () => {
   test('notes all of them, and says so when the slice is over', async () => {
     const { a, b, c } = await trio();
-    const waiting = lanes.waitToPass(c, settings('400'), want(['src/a.ts', 'src/b.ts']));
-    assert.ok(await until(() => ticketOf(c).data.waits?.[process.pid]));
-    const wait = ticketOf(c).data.waits[process.pid];
+    // The first pause follows the note: the slice ends there, however long `ps` took until then.
+    const slice = { ...settings('60000') };
+    let wait = null;
+    const sleep = async () => {
+      wait ??= ticketOf(c).data.waits[process.pid];
+      slice.sliceMs = 0;
+    };
+    const waited = await lanes.waitToPass(c, slice, want(['src/a.ts', 'src/b.ts']), { sleep });
     assert.deepEqual(
       [wait.for, wait.also, wait.files, wait.wide],
       [ticketOf(a).seq, [ticketOf(b).seq], ['src/a.ts', 'src/b.ts'], false],
     );
-    const waited = await waiting;
     assert.equal(waited.outcome, 'slice');
     assert.deepEqual(
       [waited.held.ticket.seq, waited.held.others.map((entry) => entry.ticket.seq)],
