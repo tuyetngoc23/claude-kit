@@ -232,6 +232,11 @@ describe('heavy', () => {
     assert.equal(label('cd src && ng build'), 'build');
     assert.equal(label('bash -c "ng test --watch=false"'), 'tests');
     assert.equal(label('nice -n 5 timeout 60 ng serve'), 'serve');
+    assert.equal(label('caffeinate -i -t 600 npx vitest run'), 'tests');
+    assert.equal(label('arch -arch x86_64 -e FOO=1 ng build'), 'build');
+    assert.equal(label('script -q /dev/null ng build'), 'build');
+    assert.equal(label('gtimeout -k 5 60 taskpolicy -c utility ng serve'), 'serve');
+    assert.equal(label('caffeinate -t 600'), null);
     assert.equal(label('for f in a b; do ng build; done'), 'build');
     assert.equal(label('ng test --watch=false && ng build'), 'build');
     assert.equal(label('agy -p hello'), 'agent');
@@ -506,18 +511,45 @@ describe('scope', () => {
     assert.match(self.args, /node/);
   });
 
-  test('tells a process that has ended but was not reaped from a running one', async () => {
-    // The shell's child ends at once; the shell has become `sleep` by then and never reaps it.
+  // The shell's child ends at once; the shell has become `sleep` by then and never reaps it.
+  async function unreaped() {
     const parent = spawn('sh', ['-c', 'sleep 0 & exec sleep 20'], { stdio: 'ignore' });
     const ended = () => scope.psRows().find((row) => row.ppid === parent.pid);
     while (!ended()) await new Promise((resolve) => setTimeout(resolve, 50));
     await new Promise((resolve) => setTimeout(resolve, 200));
-    const zombie = ended().pid;
+    return { parent, zombie: ended().pid };
+  }
+
+  test('tells a process that has ended but was not reaped from a running one', async () => {
+    const { parent, zombie } = await unreaped();
     assert.equal(scope.isAlive(zombie), false);
     assert.deepEqual(scope.living([parent.pid, zombie, 99999999]), [parent.pid]);
     assert.equal(scope.killProcesses([parent.pid, -parent.pid]), 2);
     assert.equal(scope.isAlive(parent.pid), false);
     await new Promise((resolve) => parent.on('exit', resolve));
+  });
+
+  test('a process that is reaped while it is looked at is not alive', async (t) => {
+    const { parent, zombie } = await unreaped();
+    const exited = new Promise((resolve) => parent.on('exit', resolve));
+    const kill = process.kill.bind(process);
+    const answers = (pid) => {
+      try {
+        return kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    // Once the first look has found it, its parent goes and the init of the system reaps it.
+    const look = (pid, name) => {
+      kill(pid, name);
+      kill(parent.pid, 'SIGKILL');
+      for (const end = Date.now() + 5000; answers(pid) && Date.now() < end;) scope.sleepSync(10);
+      return true;
+    };
+    t.mock.method(process, 'kill', look, { times: 1 });
+    assert.equal(scope.isAlive(zombie), false);
+    await exited;
   });
 
   test('reads when a process started, the same on every call', () => {

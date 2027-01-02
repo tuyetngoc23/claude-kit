@@ -146,12 +146,42 @@ const UNTIL_TOLD = [
   'setInterval(() => fs.existsSync(process.argv[2]) && process.exit(0), 100);',
 ];
 // Asks the guard from inside the job it runs in, then stays until the file it is given exists.
+// The runner notes its job once `ps` has answered, which may take longer than this one's start.
 const ASK = [
   "import { spawnSync } from 'node:child_process';",
   "import fs from 'node:fs';",
   'const [bin, until, ...args] = process.argv.slice(2);',
+  'const { CLAUDE_KIT_STATE_DIR: state, CLAUDE_KIT_GUARD_UNIT: unit } = process.env;',
+  'while (!fs.existsSync(`${state}/jobs/${unit}.json`))',
+  '  await new Promise((next) => setTimeout(next, 20));',
   "spawnSync(process.execPath, [bin, 'guard', ...args], { stdio: 'inherit' });",
   'setInterval(() => fs.existsSync(until) && process.exit(0), 100);',
+];
+
+// Starts a helper that leads a process group of its own, as Playwright and Puppeteer start their
+// browser, and ends it before it ends itself.
+const WITH_HELPER = [
+  "import { spawn } from 'node:child_process';",
+  "const hold = 'const held = Buffer.alloc(300 * 1048576, 1); setInterval(() => held[0], 1000);';",
+  "const helper = spawn(process.execPath, ['-e', hold], { detached: true, stdio: 'ignore' });",
+  "helper.on('exit', () => process.exit(0));",
+  "setTimeout(() => helper.kill('SIGKILL'), 3500);",
+];
+// Starts itself once more in the group of the job, says which helper that one has, and ends first.
+const LEAVES_KEEPER = [
+  "import { spawn } from 'node:child_process';",
+  "const stay = ['-e', 'setInterval(() => {}, 1000)'];",
+  "if (process.argv[2] === 'keep') {",
+  "  const helper = spawn(process.execPath, stay, { detached: true, stdio: 'ignore' });",
+  '  console.log(`helper ${helper.pid}`);',
+  '} else {',
+  "  const keep = [process.argv[1], 'keep'];",
+  "  const keeper = spawn(process.execPath, keep, { stdio: ['ignore', 'pipe', 'inherit'] });",
+  "  keeper.stdout.once('data', (text) => {",
+  '    process.stdout.write(text);',
+  '    process.exit(0);',
+  '  });',
+  '}',
 ];
 
 const MAC_COUNTERS = [
@@ -524,6 +554,38 @@ describe('a job started inside another job', () => {
       assert.deepEqual(machine.notes(), []);
     } finally {
       if (isAlive(inner.group)) process.kill(-inner.group, 'SIGKILL');
+    }
+  });
+});
+
+describe('a process of the job that leads a group of its own', () => {
+  // Without /proc no marker tells whose process it is: only its place under the job does.
+  const apart = (name) => {
+    const machine = world(name);
+    machine.env.CLAUDE_KIT_NO_PROCFS = '1';
+    return machine;
+  };
+
+  test('its memory counts as memory of the job', { skip: short }, () => {
+    const machine = apart('helper-memory');
+    const job = [process.execPath, machine.script('helper.mjs', WITH_HELPER)];
+    const run = machine.guard('run', '--label', 'tests', '--', ...job);
+    assert.equal(run.status, 0, `${run.stdout}${run.stderr}`);
+    const peakMB = Number(/ · peak (\d+)M /.exec(run.stdout)?.[1]);
+    assert.ok(peakMB >= 300, run.stdout);
+  });
+
+  test('it ends with the job, also when the first process of the job is gone by then', () => {
+    const machine = apart('helper-end');
+    const job = [process.execPath, machine.script('keeper.mjs', LEAVES_KEEPER)];
+    const run = machine.guard('run', '--label', 'default', '--', ...job);
+    const helper = Number(/^helper (\d+)$/m.exec(run.stdout)?.[1]);
+    try {
+      assert.equal(run.status, 0, `${run.stdout}${run.stderr}`);
+      assert.match(run.stdout, / · leftovers killed 2 · /);
+      assert.equal(isAlive(helper), false);
+    } finally {
+      if (helper && isAlive(helper)) process.kill(helper, 'SIGKILL');
     }
   });
 });

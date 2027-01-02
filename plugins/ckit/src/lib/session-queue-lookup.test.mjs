@@ -77,6 +77,15 @@ describe('shellLooks', () => {
   ];
   for (const command of WAITS)
     test(`waits: ${command || '(empty line)'}`, () => assert.equal(shellLooks(command), false));
+
+  test('waits: a file of the checkout that is written through a link', () => {
+    const [folder, file] = [path.join(base, 'link'), path.join(base, 'notes.md')];
+    fs.writeFileSync(path.join(root, 'notes.md'), 'x\n');
+    fs.symlinkSync(root, folder);
+    fs.symlinkSync(path.join(root, 'notes.md'), file);
+    for (const target of [path.join(folder, 'src', 'new.ts'), file])
+      assert.equal(shellLooks(`echo x > ${target}`), false, target);
+  });
 });
 
 describe('powershellLooks', () => {

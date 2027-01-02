@@ -3,7 +3,7 @@
 import path from 'node:path';
 import { DRAFT_PUT, draftFiles } from './draft-call.mjs';
 import { evaluateCommand } from './policy.mjs';
-import { ROOT } from './root.mjs';
+import { canonical, ROOT } from './root.mjs';
 import { nestedCheckout, ownPath } from './session-queue.mjs';
 import {
   ckitReports,
@@ -42,7 +42,7 @@ function elsewhere(call, cwd) {
     call.dirs.reduce((at, next) => path.resolve(at, next), path.resolve(cwd, base)),
   );
   return dirs.every((dir) => {
-    const rel = path.relative(ROOT, dir);
+    const rel = path.relative(ROOT, canonical(dir));
     return rel.startsWith('..') || path.isAbsolute(rel) || nestedCheckout(path.join(rel, 'x'));
   });
 }

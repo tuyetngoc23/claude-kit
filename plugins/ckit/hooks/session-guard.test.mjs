@@ -58,7 +58,15 @@ const { clearHead, interrupted, notified, planHead, queued, toolResult, typed, w
   await import('../src/lib/transcript-fixture.mjs');
 const hook = fileURLToPath(new URL('./session-guard.mjs', import.meta.url));
 
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+// The repository once more, as `/tmp` leads to `/private/tmp` on macOS.
+const linked = `${root}-linked`;
+fs.symlinkSync(root, linked);
+const caseful =
+  process.platform === 'darwin' && fs.existsSync(path.join(root, 'SRC'))
+    ? false
+    : 'this disk tells upper from lower case';
+
+after(() => [linked, root].forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
 
 // The lists below are the "readonly" mode; the other modes name themselves.
 const evaluate = (command, { manifest = [], cwd = root, git = 'readonly', ...rest } = {}) =>
@@ -144,6 +152,17 @@ const ALLOW = [
   'storybook build -o /tmp/sb',
   'bun run lint',
   'bun x prettier --check src/app/a.ts',
+  // What macOS and zsh put before a command: around a read, and with no command at all.
+  'arch',
+  'arch -arm64 git status',
+  'caffeinate -t 60',
+  'caffeinate -i -w 1 git status',
+  'xcrun --find git',
+  'script -q /dev/null git status',
+  "gsed -n '1,3p' package.json",
+  'repeat 3 git status',
+  '[[ -d .git ]] && git status',
+  'trash /tmp/scratch',
 ];
 
 const DENY = [
@@ -266,6 +285,34 @@ const DENY = [
   'rm -rf .next',
   'rm -rf apps/web/.next',
   'rm -rf apps/web/node_modules',
+  'arch -arm64 git push',
+  'arch -arch x86_64 -d FOO -e BAR=1 git push',
+  'caffeinate -is git push',
+  'caffeinate -t 60 git push',
+  'xcrun git push',
+  'xcrun --sdk macosx git push',
+  'taskpolicy -c utility git push',
+  "sandbox-exec -p '(version 1)(allow default)' git push",
+  'script -q /dev/null git push',
+  "script -qc 'git push' /dev/null",
+  "script -q /dev/null -c 'git push'",
+  'script -t 0 /dev/null git -c a.b=c push',
+  'gtimeout -k 5 60 git push',
+  'gxargs -n1 git add',
+  'env -P /opt/homebrew/bin git push',
+  "env -S'git push'",
+  'xargs -J % git push origin %',
+  'xargs -i git push origin {}',
+  '=git push',
+  '- git push',
+  'coproc git push',
+  'repeat 2 git push',
+  'if [[ -d .git ]] { git push }',
+  'if [[ -d .git ]] git push',
+  'grm -rf node_modules',
+  'trash .git',
+  'mv .git ~/.Trash/',
+  'mv -f dist ~/.Trash',
 ];
 
 const ASK = [
@@ -310,6 +357,7 @@ const ASK = [
   'storybook build',
   'bun add lodash',
   'bun install',
+  'caffeinate -i npm install',
 ];
 
 describe('bash policy', () => {
@@ -343,6 +391,27 @@ describe('bash policy', () => {
       evaluate('prettier --write src/app/mine.ts src/app/b.ts', { manifest }).decision,
       'deny',
     );
+  });
+});
+
+describe('what a removal would hit', () => {
+  test('the shared folders are known by a path through a link as well', () => {
+    for (const target of ['node_modules', '.git', '*', 'src/../.angular/cache'])
+      assert.equal(evaluate(`rm -rf ${linked}/${target}`).decision, 'deny', target);
+    assert.equal(evaluate(`rm -rf ${linked}/src/app/old`).decision, null);
+    // The link itself is a file like any other; with a slash, rm on macOS follows it.
+    assert.equal(evaluate(`rm ${linked}`).decision, null);
+    assert.equal(evaluate(`rm -rf ${linked}/`).decision, 'deny');
+  });
+  test('and in another spelling, where the disk takes it for the same', { skip: caseful }, () => {
+    for (const target of ['.GIT', root.toUpperCase(), path.join(linked, '.Git')])
+      assert.equal(evaluate(`rm -rf ${target}`).decision, 'deny', target);
+  });
+  test('the message names the program that was typed', () => {
+    assert.match(evaluate('trash .git').reason, /^trash \.git would break every session/);
+    assert.match(evaluate('mv .git ~/.Trash/').reason, /^mv \.git would break every session/);
+    assert.equal(evaluate('mv src/app/a.ts ~/.Trash/').decision, null);
+    assert.deepEqual(evaluate('trash src/app/a.ts').writes, ['src/app/a.ts']);
   });
 });
 
@@ -542,6 +611,8 @@ describe('git under working-branches', () => {
       ['env -i git add .', 'env -i'],
       ['env -C /x git add .', 'env -C'],
       ['env --chdir=/x git add .', 'env --chdir'],
+      ['env -P /opt/homebrew/bin git add .', 'env -P'],
+      ['arch -c git add .', 'arch -c'],
     ])
       assert.equal(working(command).call.unsure, unsure, command);
     assert.equal(working('git --no-pager -c color.ui=never add .').call.unsure, null);
@@ -599,6 +670,7 @@ describe('git under working-branches', () => {
     assert.deepEqual(env('GIT_DIR=/x git add .'), [set('GIT_DIR', '/x')]);
     assert.deepEqual(env('GIT_DIR=/x nohup git add .'), [set('GIT_DIR', '/x')]);
     assert.deepEqual(env('env GIT_INDEX_FILE=/x git add .'), [set('GIT_INDEX_FILE', '/x')]);
+    assert.deepEqual(env('arch -arm64 -e GIT_DIR=/x git add .'), [set('GIT_DIR', '/x')]);
     assert.deepEqual(env('export GIT_WORK_TREE=/x; git add .'), [set('GIT_WORK_TREE', '/x')]);
     assert.deepEqual(env('GIT_DIR=/x; git add .'), [set('GIT_DIR', '/x')]);
     assert.deepEqual(env('GIT_DIR=/x; export GIT_DIR; git add .'), [
@@ -644,6 +716,12 @@ describe('write tracking', () => {
     ['rm src/app/old.ts', ['src/app/old.ts']],
     ['cp src/app/a.ts /tmp/x.ts', []],
     ['echo x > /dev/null 2>&1', []],
+    // The sed and touch of macOS: a suffix is a word of its own, `-A` takes a time.
+    ["sed -i '' 's/a/b/' src/app/a.ts", ['src/app/a.ts']],
+    ["sed -i '' -e 's/a/b/' src/app/a.ts", ['src/app/a.ts']],
+    ["sed -E -I .bak 's/a/b/' src/app/a.ts", ['src/app/a.ts']],
+    ["gsed -i 's/a/b/' src/app/a.ts", ['src/app/a.ts']],
+    ['touch -A 0100 src/app/a.ts', ['src/app/a.ts']],
   ];
   for (const [command, expected] of cases) {
     test(command, () => assert.deepEqual(evaluate(command).writes.sort(), [...expected].sort()));
@@ -656,6 +734,35 @@ describe('toRepoPath', () => {
     assert.equal(toRepoPath('app/x.ts', { cwd: path.join(root, 'src') }), 'src/app/x.ts');
     assert.equal(toRepoPath('/etc/passwd'), null);
     assert.equal(toRepoPath(path.join(state, 'projects/abc/sessions/s/files.txt')), null);
+  });
+  test('a path through a link is the file it leads to, also below a folder still to be made', () => {
+    assert.equal(toRepoPath(path.join(linked, 'src/app/a.ts')), 'src/app/a.ts');
+    assert.equal(toRepoPath(path.join(linked, 'src/new/deep/x.ts')), 'src/new/deep/x.ts');
+    assert.equal(toRepoPath('new/x.ts', { cwd: linked }), 'new/x.ts');
+    // A link inside the repository is a file of its own.
+    fs.symlinkSync('a.ts', path.join(root, 'src/app/link.ts'));
+    assert.equal(toRepoPath('src/app/link.ts'), 'src/app/link.ts');
+    fs.rmSync(path.join(root, 'src/app/link.ts'));
+  });
+  test('another spelling of a file is that file, where the disk says so', { skip: caseful }, () => {
+    assert.equal(toRepoPath('SRC/App/A.TS'), 'src/app/a.ts');
+    assert.equal(toRepoPath('Src/app/New.ts'), 'src/app/New.ts');
+    const name = 'Hướng dẫn.md';
+    fs.writeFileSync(path.join(root, name.normalize('NFD')), 'x\n');
+    for (const form of ['NFC', 'NFD'])
+      assert.equal(toRepoPath(name.normalize(form)), name.normalize('NFC'), form);
+    fs.rmSync(path.join(root, name));
+    // Also once the file is gone, or before it is there: git names files in this form on macOS.
+    assert.equal(toRepoPath(name.normalize('NFD')), name.normalize('NFC'));
+    // Renamed on the disk alone, a file is still the one git knows by its old name.
+    const git = (...args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+    fs.writeFileSync(path.join(root, 'src/app/case.ts'), 'x\n');
+    git('add', 'src/app/case.ts');
+    fs.renameSync(path.join(root, 'src/app/case.ts'), path.join(root, 'src/app/Case.ts'));
+    assert.equal(toRepoPath('src/app/case.ts'), 'src/app/case.ts');
+    git('rm', '-qf', '--cached', 'src/app/case.ts');
+    assert.equal(toRepoPath('src/app/case.ts'), 'src/app/Case.ts');
+    fs.rmSync(path.join(root, 'src/app/Case.ts'));
   });
   test('Windows paths', () => {
     const win = { root: 'C:\\dev\\console', cwd: 'C:\\dev\\console' };

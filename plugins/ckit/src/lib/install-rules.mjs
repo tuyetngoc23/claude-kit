@@ -19,7 +19,7 @@ export const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i;
 export const PACKAGE_SPEC = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(@[\w.^~<>=|*+-]+)?$/i;
 // Coarse on purpose: only used to stay cautious about a command the parser could not read.
 export const INSTALL_WORD =
-  /\b(npx|pnpx|pnx|bunx|dlx)\b|\b(npm|pnpm|pn|yarn|bun|pip3?|pipx|cargo|gem|brew|go|apt|apt-get|snap|playwright|corepack|ckit)\s+(-\S+\s+)*(i|install|installs|add|ci|create|exec|x|prepare|global)\b|\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?\w*sh\b/;
+  /\b(npx|pnpx|pnx|bunx|dlx)\b|\b(npm|pnpm|pn|yarn|bun|pip3?|pipx|cargo|gem|brew|port|mas|go|apt|apt-get|snap|playwright|corepack|ckit)\s+(-\S+\s+)*(i|install|installs|reinstall|upgrade|bundle|tap|get|add|ci|create|exec|x|prepare|global)\b|\b(softwareupdate|installer|xcode-select)\s+-|\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?\w*sh\b/;
 
 const EMPTY = new Set();
 const MIN_WHY = 10;
@@ -58,6 +58,12 @@ const RUNNER_WITH_VALUE = set(
 const PIP_WITH_VALUE = set(
   '-r --requirement -c --constraint -e --editable -t --target -i --index-url --extra-index-url -f --find-links --prefix --root --python --platform --python-version --implementation --abi --upgrade-strategy --cache-dir --src --only-binary --no-binary --progress-bar --report --trusted-host --config-settings',
 );
+const BREW_VERBS = set('install reinstall upgrade version-install tap bundle exec x');
+const BREW_BUNDLE = set('install upgrade');
+const INSTALLER_QUERY =
+  /^-(dominfo|volinfo|pkginfo|query|vers|help|config|listiso|showChoices(XML|AfterApplyingChangesXML))$/;
+const UPDATE_FETCHES =
+  /^(--install|--download|--fetch-full-installer|--install-rosetta|-[a-zA-Z]*[id][a-zA-Z]*)$/;
 const APT = {
   system: true,
   verbs: ['install'],
@@ -79,11 +85,14 @@ const MANAGERS = {
     normalize: (name) => name.split(':')[0],
     remove: (names) => `gem uninstall -x ${names}`,
   },
-  brew: {
+  port: {
+    system: true,
     verbs: ['install'],
-    query: ['-n', '--dry-run'],
-    remove: (names) => `brew uninstall ${names}`,
+    updates: ['upgrade'],
+    aside: /^[+@]/,
+    remove: (names) => `sudo port uninstall ${names}`,
   },
+  mas: { verbs: ['install', 'get', 'purchase', 'lucky'], updates: ['upgrade', 'update'] },
   go: {
     verbs: ['install'],
     projectVerbs: ['get'],
@@ -100,11 +109,13 @@ const MANAGERS = {
     remove: (names) => `sudo snap remove ${names}`,
   },
 };
+// Playwright and Cypress keep downloads where the system keeps caches; the others use ~/.cache.
+const CACHES = process.platform === 'darwin' ? '~/Library/Caches' : '~/.cache';
 const COREPACK = ['a package manager release', '~/.cache/node/corepack', 'corepack cache clean'];
 const DOWNLOADS = {
   'playwright install': [
     'browser binaries (hundreds of MB)',
-    '~/.cache/ms-playwright',
+    `${CACHES}/ms-playwright`,
     'npx playwright uninstall --all',
   ],
   'playwright install-deps': [
@@ -114,7 +125,7 @@ const DOWNLOADS = {
   ],
   'cypress install': [
     'the Cypress binary (hundreds of MB)',
-    '~/.cache/Cypress',
+    `${CACHES}/Cypress`,
     'npx cypress cache clear',
   ],
   'puppeteer browsers': [
@@ -143,6 +154,14 @@ const DETECTORS = {
   pip3: (args, program) => pip(program, args),
   python: pythonModule,
   python3: pythonModule,
+  brew,
+  installer: (args, program) =>
+    has(wordSet(args), '-pkg', '-package') &&
+    !args.some((word) => INSTALLER_QUERY.test(word.text)) &&
+    wholeLine(program, args),
+  softwareupdate: (args, program) =>
+    args.some((word) => UPDATE_FETCHES.test(word.text)) && wholeLine(program, args),
+  'xcode-select': (args, program) => has(wordSet(args), '--install') && wholeLine(program, args),
 };
 
 // `@scope/name@1.2.3` → `@scope/name`; `name@tag` → `name`.
@@ -172,7 +191,7 @@ export function detectInstall(program, args, { piped = false, fed = false } = {}
       : DOWNLOAD_PROGRAMS.has(program)
         ? download
         : null;
-  const found = detector?.(args, program) ?? remoteScript(program, args, piped);
+  const found = detector?.(args, program) || remoteScript(program, args, piped);
   if (!found) return null;
   // Names read from xargs are as invisible to the user as names built from a variable.
   return fed ? { ...found, dynamic: true } : found;
@@ -357,22 +376,54 @@ function pip(tool, args) {
   return { kind: 'user', tool: label, family: 'pip', ...packages, remove };
 }
 
+// `brew upgrade` and what a Brewfile lists change packages that are there: no command undoes that.
+function brew(args) {
+  const { index, sub } = subcommand(args);
+  if (!BREW_VERBS.has(sub)) return null;
+  const { flags, rest } = parse(args.slice(index + 1), new Set(['--file']));
+  if (has(flags, '--help', '-h', '-n', '--dry-run')) return null;
+  if (sub === 'tap' && !rest.length) return null;
+  if (sub === 'bundle' && rest.length && !BREW_BUNDLE.has(rest[0].text)) return null;
+  const listed = sub === 'bundle' || sub === 'exec' || sub === 'x' ? [] : rest;
+  // A tap is named by its first word, and a version (`node@20`) is a part of a formula's name.
+  const packages = named(sub === 'tap' ? listed.slice(0, 1) : listed, (name) => name);
+  const undo = sub === 'upgrade' ? null : sub === 'tap' ? 'brew untap' : 'brew uninstall';
+  const remove = undo && packages.names.length ? `${undo} ${packages.names.join(' ')}` : null;
+  return { kind: 'user', tool: `brew ${sub}`, family: 'brew', ...packages, remove };
+}
+
+// The installers of macOS name what they install in their options, so the whole line is shown.
+const wholeLine = (program, args) => ({
+  kind: 'user',
+  tool: [program, ...args.map((word) => word.text)].join(' '),
+  family: program,
+  ...named([]),
+  dynamic: args.some((word) => word.dynamic),
+  remove: null,
+});
+
 function generic(args, program) {
   const manager = MANAGERS[program];
   const { index, sub } = subcommand(args);
   const project = manager.projectVerbs?.includes(sub);
-  if (!sub || (!project && !manager.verbs.includes(sub))) return null;
+  const updates = manager.updates?.includes(sub);
+  if (!sub || (!project && !updates && !manager.verbs.includes(sub))) return null;
   const { flags, rest } = parse(args.slice(index + 1), new Set(manager.withValue ?? []));
   if (has(flags, '--help', '-h', ...(manager.query ?? []))) return null;
   const tool = `${program} ${sub}`;
   if (project) return { kind: 'project', tool, family: program, ...named(rest) };
-  const packages = named(rest, manager.normalize);
+  const packages = named(
+    rest.filter((word) => !manager.aside?.test(word.text)),
+    manager.normalize,
+  );
+  // An update in place has no clean undo, so no removal command is offered for it.
+  const removable = !updates && packages.names.length > 0;
   return {
-    kind: manager.system ? 'system' : 'user',
+    kind: manager.system && !updates ? 'system' : 'user',
     tool,
     family: program,
     ...packages,
-    remove: packages.names.length ? manager.remove(packages.names.join(' ')) : null,
+    remove: (removable && manager.remove?.(packages.names.join(' '))) || null,
   };
 }
 
@@ -473,7 +524,7 @@ function judge(detection, lookup) {
       );
     case 'user':
       return ask(
-        `STAYS on this machine: ${what}. ckit cannot remove it${remove ? `; uninstall with \`${remove}\` (its dependencies and download cache stay behind)` : ''}.`,
+        `STAYS on this machine: ${what}. ${remove ? `ckit cannot remove it; uninstall with \`${remove}\` (its dependencies and download cache stay behind)` : 'ckit cannot undo it'}.`,
         detection,
       );
     case 'system':
@@ -644,6 +695,8 @@ function subcommand(args, withValue = EMPTY) {
 const without = (args, index) => [...args.slice(0, index), ...args.slice(index + 1)];
 
 const has = (flags, ...names) => names.some((name) => flags.has(name));
+
+const wordSet = (args) => new Set(args.map((word) => word.text));
 
 function parse(args, withValue = EMPTY) {
   const flags = new Set();

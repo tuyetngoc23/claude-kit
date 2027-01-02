@@ -21,7 +21,15 @@ import {
 } from '../lib/grant.mjs';
 import { idleWatch } from '../lib/idle.mjs';
 import { onPath } from '../lib/installs.mjs';
-import { forgetJob, guardJobs, noteJob, partsOf, plainJobs, stopJobs } from '../lib/jobs.mjs';
+import {
+  forgetJob,
+  groupsInside,
+  guardJobs,
+  noteJob,
+  partsOf,
+  plainJobs,
+  stopJobs,
+} from '../lib/jobs.mjs';
 import {
   budgetKey,
   configuredBudget,
@@ -193,7 +201,7 @@ async function attempt(job, budget, queue, live) {
   // Without a cgroup a job is its process group, what still hangs under it in another group and,
   // where /proc shows the marker, what left both.
   const stopPlain = () => {
-    const tree = descendants(child.pid);
+    const tree = jobProcesses(child.pid).map((row) => row.pid);
     const killed = killGroup(child.pid);
     forgetJob(unit);
     // A job started inside this one leads a group of its own, and its runner may have died
@@ -558,7 +566,7 @@ async function watch({ job, budget, queue, child, dir: firstDir, exited, idleOf,
       if (ooms && ooms.kills >= stats.oomKills)
         Object.assign(stats, { oomKills: ooms.kills, ownOoms: ooms.own });
       lookAround();
-    } else stats.rssPeakMB = Math.max(stats.rssPeakMB, groupRssMB(child.pid));
+    } else stats.rssPeakMB = Math.max(stats.rssPeakMB, jobRssMB(child.pid, unit));
   };
   let stopping = false;
   let warmNoted = false;
@@ -760,21 +768,36 @@ function killGroup(pid) {
 }
 
 // One -o per column is the POSIX spelling; some ps read a joined list after "=" as one header.
-// A member in state Z has ended and only waits for its parent, which is this very process.
-function psGroup(pgid) {
-  const args = ['-A', '-o', 'pid=', '-o', 'pgid=', '-o', 'rss=', '-o', 'stat='];
-  const run = spawnSync('ps', args, { encoding: 'utf8' });
+// A process in state Z has ended and only waits for its parent, which may be this very one.
+function processes() {
+  const columns = ['pid=', 'ppid=', 'pgid=', 'rss=', 'stat='].flatMap((name) => ['-o', name]);
+  const run = spawnSync('ps', ['-A', ...columns], { encoding: 'utf8' });
   return (run.stdout ?? '')
     .split('\n')
     .map((line) => line.trim().split(/\s+/))
-    .filter(([, , , state]) => state && !state.startsWith('Z'))
-    .map((fields) => fields.slice(0, 3).map(Number))
-    .filter(([pid, group]) => group === pgid && pid !== process.pid);
+    .filter(([, , , , state]) => state && !state.startsWith('Z'))
+    .map((fields) => fields.slice(0, 4).map(Number))
+    .map(([pid, ppid, group, rssKB]) => ({ pid, ppid, group, rssKB }))
+    .filter(({ pid }) => pid !== process.pid);
 }
 
-function groupRssMB(pgid) {
-  return Math.round(psGroup(pgid).reduce((sum, [, , rss]) => sum + rss, 0) / 1024);
+const psGroup = (pgid) => processes().filter((row) => row.group === pgid);
+
+// A job without a cgroup: its process group, and what hangs under it in groups of their own,
+// as the browser of a test runner does. `apart` are groups that are left out with all below.
+function jobProcesses(pgid, apart = []) {
+  const rows = processes().filter((row) => !apart.includes(row.group));
+  // Hung under a root that no process has, the members of the group take one walk together.
+  const tree = rows.map((row) => (row.group === pgid ? { ...row, ppid: -1 } : row));
+  const found = new Set(descendants(-1, tree));
+  return rows.filter((row) => found.has(row.pid));
 }
+
+// A job started inside this one is measured by its own runner, as a scope of its own is on Linux.
+const jobRssMB = (pgid, unit) =>
+  Math.round(
+    jobProcesses(pgid, groupsInside(unit)).reduce((sum, row) => sum + row.rssKB, 0) / 1024,
+  );
 
 // What each running job uses and holds, for the status line and for a job that waits.
 export function holders(running) {

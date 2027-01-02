@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, SESSIONS_DIR, STATE_DIR } from './root.mjs';
@@ -71,17 +72,31 @@ export function pruneSessions(maxAgeDays = SESSION_TTL_DAYS) {
 }
 
 // Returns a repo-relative POSIX path, or null for files outside the repo or inside ckit's state dir.
+// On macOS accented letters are composed, as git names files there whatever the disk holds.
 export function toRepoPath(file, { root = ROOT, cwd = root } = {}) {
   if (typeof file !== 'string' || !file.trim()) return null;
   const windows = /^[A-Za-z]:[\\/]|^\\\\/.test(root);
   const api = windows ? path.win32 : path.posix;
   const input = windows ? file.replace(/^\/([A-Za-z])\//, '$1:/') : file;
   const absolute = api.resolve(cwd, input);
-  const resolved = windows ? absolute : realParent(absolute);
+  const resolved = windows ? absolute : onDisk(absolute);
   const rel = api.relative(root, resolved);
   if (!rel || rel.startsWith('..') || api.isAbsolute(rel)) return null;
-  const posix = rel.split(api.sep).join('/');
+  const spelled = rel.split(api.sep).join('/');
+  const posix = process.platform === 'darwin' ? nameInGit(spelled, absolute, root) : spelled;
   return isStatePath(posix, root, api) ? null : posix;
+}
+
+// A file whose letter case changed on the disk alone keeps its old name in git, and these paths
+// are compared with git's lists. Asked only where the path is typed unlike the disk has it.
+function nameInGit(spelled, typed, root) {
+  const rel = spelled.normalize('NFC');
+  const tail = typed.normalize('NFC').split('/').slice(-rel.split('/').length).join('/');
+  if (tail === rel || folded(tail) !== folded(rel)) return rel;
+  const args = ['-C', root, 'ls-files', '-z', '--', `:(icase,literal)${rel}`];
+  const run = spawnSync('git', args, { encoding: 'utf8', timeout: 3000 });
+  const names = (run.stdout ?? '').split('\0');
+  return names.find((name) => folded(name) === folded(rel)) ?? rel;
 }
 
 function isStatePath(posix, root, api) {
@@ -90,11 +105,27 @@ function isStatePath(posix, root, api) {
   return posix === stateRel || posix.startsWith(`${stateRel}/`);
 }
 
-function realParent(file) {
+const folded = (text) => text.normalize('NFC').toLowerCase();
+
+// The path as the disk has it: links on the way are followed, and where another spelling opens
+// the same file (macOS), the file's own name counts. A link at the end stays itself.
+export function onDisk(file) {
+  const parent = path.dirname(file);
+  if (parent === file) return file;
+  let place;
   try {
-    return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+    place = path.join(fs.realpathSync.native(parent), path.basename(file));
   } catch {
-    return file;
+    // A folder that is still to be made lies below one that is there.
+    return path.join(onDisk(parent), path.basename(file));
+  }
+  try {
+    const real = fs.realpathSync.native(place);
+    // A file with several hard links may answer with the name of another one.
+    const same = !fs.lstatSync(place).isSymbolicLink() && folded(real) === folded(place);
+    return same ? real : place;
+  } catch {
+    return place;
   }
 }
 

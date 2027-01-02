@@ -112,6 +112,10 @@ describe('ckit draft: take, status and drop', () => {
     assert.equal(refused([]), 'name the files to take');
     assert.match(refused(['src/a.ts'], { to: 'drafts' }), /^drafts lies inside this checkout/);
     assert.match(refused(['src/a.ts'], { to: root }), /lies inside this checkout/);
+    const link = path.join(base, 'link');
+    fs.symlinkSync(root, link);
+    for (const to of [link, path.join(link, 'new', 'drafts')])
+      assert.match(refused(['src/a.ts'], { to }), /lies inside this checkout/);
     assert.equal(
       refused(['src/b.ts', '../x.ts'], { to: pad }),
       '../x.ts is not a file of this checkout',

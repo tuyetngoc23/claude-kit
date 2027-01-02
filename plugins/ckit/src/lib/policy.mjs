@@ -11,10 +11,10 @@ import {
   feedsDownload,
   isQuery,
 } from './install-rules.mjs';
-import { ROOT, toRepoPath } from './manifest.mjs';
-import { packageDirOf } from './root.mjs';
+import { onDisk, ROOT, toRepoPath } from './manifest.mjs';
+import { canonical, packageDirOf } from './root.mjs';
 import { gitVerdict } from './git-reads.mjs';
-import { dropOptions, optionValue, positionalWords } from './shell-args.mjs';
+import { dropOptions, optionValue, plainTool, positionalWords } from './shell-args.mjs';
 
 const GIT_WORD = /\bgit(\.exe)?\b/i;
 const ASSIGNMENT = /^[A-Za-z_]\w*(\[[^\]]*\])?\+?=/;
@@ -350,11 +350,15 @@ function runProgram(head, args, cmd, state) {
     return;
   }
   if (expandAlias(head, args, cmd, state)) return;
-  const program = head.text
-    .split(/[\\/]/)
-    .pop()
-    .toLowerCase()
-    .replace(/\.(exe|cmd|bat|com|ps1)$/, '');
+  // zsh puts the path of the program in place of `=name`.
+  const program = plainTool(
+    head.text
+      .replace(/^=(?=\w)/, '')
+      .split(/[\\/]/)
+      .pop()
+      .toLowerCase()
+      .replace(/\.(exe|cmd|bat|com|ps1)$/, ''),
+  );
   // `function name { body`: the body's first command is in this same list of words.
   if (program === 'function') return runWords(args.slice(1), cmd, state);
   if (HEADERS.has(program)) return;
@@ -469,6 +473,18 @@ const HANDLERS = {
   noglob: wrapper(),
   nocorrect: wrapper(),
   time: wrapper(['-f', '-o', '--format', '--output']),
+  '-': wrapper(),
+  coproc: wrapper(),
+  repeat: wrapper([], { positionalsBeforeCommand: 1 }),
+  '[[': conditionBlock,
+  arch: archWrapper,
+  caffeinate: wrapper(['-t', '-w']),
+  'sandbox-exec': wrapper(['-f', '-n', '-p', '-D']),
+  script: scriptWrapper,
+  taskpolicy: wrapper(['-d', '-g', '-c', '-t', '-l', '-p']),
+  xcrun: wrapper(['-sdk', '--sdk', '-toolchain', '--toolchain'], {
+    queries: ['-f', '-find', '--find'],
+  }),
   nice: wrapper(['-n', '--adjustment']),
   ionice: wrapper(['-c', '-n', '--class', '--classdata']),
   timeout: wrapper(['-s', '-k', '--signal', '--kill-after'], { positionalsBeforeCommand: 1 }),
@@ -478,13 +494,13 @@ const HANDLERS = {
       '-a',
       '-d',
       '-E',
-      '-e',
       '-I',
-      '-i',
+      '-J',
       '-L',
-      '-l',
       '-n',
       '-P',
+      '-R',
+      '-S',
       '-s',
       '--arg-file',
       '--delimiter',
@@ -530,6 +546,7 @@ const HANDLERS = {
   rmdir: removeCommand,
   unlink: removeCommand,
   shred: removeCommand,
+  trash: (args, cmd, state) => removeTargets(positionalWords(args, new Set()), 'trash', state),
   'remove-item': (args, cmd, state) => removeTargets(psTargets(args), 'Remove-Item', state),
   ri: (args, cmd, state) => removeTargets(psTargets(args), 'Remove-Item', state),
   del: (args, cmd, state) => removeTargets(psTargets(args), 'del', state),
@@ -537,7 +554,7 @@ const HANDLERS = {
   rd: (args, cmd, state) => removeTargets(psTargets(args), 'rd', state),
   mv: (args, cmd, state) => copyOrMove(args, state, true),
   cp: (args, cmd, state) => copyOrMove(args, state, false),
-  touch: writeTargets(['-d', '-t', '-r', '--date', '--reference']),
+  touch: writeTargets(['-A', '-d', '-t', '-r', '--date', '--reference']),
   tee: writeTargets([]),
   truncate: writeTargets(['-s', '--size', '-r', '--reference']),
   sed: sedCommand,
@@ -661,27 +678,69 @@ function envWrapper(args, cmd, state) {
     const text = args[i].text;
     if (text === '-S' || text === '--split-string')
       return inspectSource(args[i + 1]?.text ?? '', state);
-    if (text.startsWith('--split-string='))
-      return inspectSource(text.slice('--split-string='.length), state);
+    if (/^(-S|--split-string=)/.test(text))
+      return inspectSource(text.replace(/^(-S|--split-string=)/, ''), state);
     if (text === '--') {
       i++;
       break;
     }
-    // Another directory or an emptied environment: git may then work on something else.
-    if (/^(-C|--chdir(=.*)?|-i|--ignore-environment|-)$/.test(text))
+    // Another directory, another git or an emptied environment: git may work on something else.
+    if (/^(-C|--chdir(=.*)?|-P|-i|--ignore-environment|-)$/.test(text))
       unsure = `env ${text.split('=')[0]}`;
-    if (['-u', '--unset', '-C', '--chdir'].includes(text)) i += 2;
+    if (['-u', '--unset', '-C', '--chdir', '-P'].includes(text)) i += 2;
     else if (text.startsWith('-') || /^[A-Za-z_]\w*=/.test(text)) {
       set.push(...assignments([args[i]]));
       i++;
     } else break;
   }
+  runChanged(args.slice(i), { set, unsure }, cmd, state);
+}
+
+// Runs `words` in an environment that a wrapper changed for them alone.
+function runChanged(words, { set, unsure }, cmd, state) {
   const outer = { scoped: state.scoped, unsure: state.unsure };
   if (set.length) state.scoped = [...outer.scoped, ...set];
   state.unsure ??= unsure;
-  runWords(args.slice(i), cmd, state);
+  runWords(words, cmd, state);
   state.scoped = outer.scoped;
   state.unsure = outer.unsure;
+}
+
+// macOS: `arch [-arm64 | -arch <name>] [-c] [-d <name>] [-e <name>=<value>] <command>`.
+function archWrapper(args, cmd, state) {
+  const set = [];
+  let unsure = null;
+  let i = 0;
+  for (; args[i]?.text.startsWith('-'); i++) {
+    const { text } = args[i];
+    if (text === '-c') unsure = 'arch -c';
+    if (text === '-e') set.push(...assignments(args.slice(i + 1, i + 2)));
+    if (['-arch', '-d', '-e'].includes(text)) i++;
+  }
+  runChanged(args.slice(i), { set, unsure }, cmd, state);
+}
+
+// `script [options] [<file> [<command>]]` on macOS; on Linux `-c` holds the command, also when
+// it comes after the file.
+function scriptWrapper(args, cmd, state) {
+  let file = false;
+  for (let i = 0; i < args.length; i++) {
+    const { text } = args[i];
+    if (/^(-[a-zA-Z]*c|--command)$/.test(text))
+      return inspectSource(args[i + 1]?.text ?? '', state);
+    if (text.startsWith('--command=')) return inspectSource(text.slice('--command='.length), state);
+    if (text === '-t') i++;
+    else if (!/^-./.test(text)) {
+      if (file) return runWords(args.slice(i), cmd, state);
+      file = true;
+    }
+  }
+}
+
+// zsh runs what follows a condition: `if [[ … ]] { git push }`, `if [[ … ]] git push`.
+function conditionBlock(args, cmd, state) {
+  const end = args.findIndex((word) => !word.quoted && word.text === ']]');
+  if (end >= 0) runWords(args.slice(end + 1), cmd, state);
 }
 
 function packageRunner(args, cmd, state) {
@@ -1088,11 +1147,16 @@ function removeCommand(args, cmd, state) {
 function removeTargets(targets, program, state) {
   for (const word of targets) {
     if (word.dynamic) continue;
-    const absolute = path.resolve(state.cwd, expandHome(word.text));
-    if (
-      isProtected(absolute) ||
-      (/[*?]/.test(word.text) && isAncestorOrSelf(path.dirname(absolute), ROOT))
-    ) {
+    const typed = path.resolve(state.cwd, expandHome(word.text));
+    const wildcard = /[*?]/.test(word.text);
+    // As typed and as the disk has it: on macOS `/tmp` is `/private/tmp`, and `.GIT` is `.git`.
+    const places = [typed, onDisk(typed)];
+    // With a slash at the end, the rm of macOS removes the folder a link leads to.
+    if (/[\\/]$/.test(word.text)) places.push(canonical(typed));
+    const hit = places.some(
+      (place) => isProtected(place) || (wildcard && isAncestorOrSelf(path.dirname(place), ROOT)),
+    );
+    if (hit) {
       return setDecision(
         state,
         'deny',
@@ -1124,21 +1188,22 @@ function copyOrMove(args, state, isMove) {
     const destIsDir = !dest.dynamic && isDirectory(path.resolve(state.cwd, dest.text));
     destinations = destIsDir ? sources.map((word) => joinWord(dest, word)) : [dest];
   }
+  // Emptying the Trash is a click away, so a move there counts as a removal.
+  if (isMove && destinations.some((word) => isInTrash(word, state)))
+    return removeTargets(sources, 'mv', state);
   if (isMove) sources.forEach((word) => trackWrite(word, state));
   destinations.forEach((word) => trackWrite(word, state));
 }
 
 function sedCommand(args, cmd, state) {
-  const inPlace = args.some(
-    ({ text }) =>
-      text.startsWith('--in-place') ||
-      (/^-[a-zA-Z]/.test(text) && !text.startsWith('--') && text.slice(1).includes('i')),
-  );
+  const inPlace = args.some(({ text }) => /^(--in-place|-[a-zA-Z]*[iI])/.test(text));
   if (!inPlace) return;
   let scriptSeen = false;
   for (let i = 0; i < args.length; i++) {
     const text = args[i].text;
-    if (['-e', '--expression', '-f', '--file'].includes(text)) {
+    // The sed of macOS takes the suffix as a word of its own: `-i ''`, `-I .bak`.
+    if (/^-[a-zA-Z]*[iI]$/.test(text) && /^(\.[\w~-]+)?$/.test(args[i + 1]?.text ?? 'x')) i++;
+    else if (['-e', '--expression', '-f', '--file'].includes(text)) {
       scriptSeen = true;
       i++;
     } else if (text.startsWith('--expression=') || text.startsWith('--file=')) scriptSeen = true;
@@ -1245,8 +1310,14 @@ function isDirectory(file) {
   }
 }
 
+function isInTrash(word, state) {
+  if (word.dynamic) return false;
+  const target = path.resolve(state.cwd, expandHome(word.text));
+  return isAncestorOrSelf(path.join(os.homedir(), '.Trash'), target);
+}
+
 function isInsideRoot(target, state) {
-  const rel = path.relative(ROOT, path.resolve(state.cwd, expandHome(target)));
+  const rel = path.relative(ROOT, onDisk(path.resolve(state.cwd, expandHome(target))));
   return !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 

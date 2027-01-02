@@ -72,6 +72,7 @@ describe('readsOnly', () => {
     'git -C /w/app status --short',
     "sed -n '1,20p' a.txt",
     "sed 's/a/b/' a.txt | head -3",
+    "gsed -n '1,20p' a.txt | gwc -l",
     "find . -name '*.ts' -exec grep -l foo {} +",
     "find . -name '*.ts' | xargs -n 1 wc -l",
     'cat a.txt 2>/dev/null; echo ---; wc -l < b.txt',
@@ -87,6 +88,8 @@ describe('readsOnly', () => {
   ];
   const others = [
     'sed -i s/a/b/ a.txt',
+    "sed -I '' s/a/b/ a.txt",
+    'gsed -i s/a/b/ a.txt',
     'echo hi > out.txt',
     'grep foo a.txt >> log.txt',
     "find . -name '*.tmp' -delete",
