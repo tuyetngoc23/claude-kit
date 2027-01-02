@@ -15,7 +15,7 @@
     "release": "node scripts/release.mjs"
   },
   "devDependencies": {
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.3",
     "typescript": "^5.9.3"
   }
 }
